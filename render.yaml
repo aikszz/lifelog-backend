@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: lifelog-backend
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate"
+    startCommand: "gunicorn lifelog_backend.wsgi:application"
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: ALLOWED_HOSTS
+        value: ".onrender.com"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: lifelog-db
+          property: connectionString
+      - key: ANTHROPIC_API_KEY
+        sync: false   # set manually in Render dashboard — don't commit real keys
+      - key: CORS_ALLOWED_ORIGINS
+        value: ""     # fill in your deployed frontend origin(s) once you have one
+
+databases:
+  - name: lifelog-db
+    plan: free
