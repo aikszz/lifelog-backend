@@ -4,7 +4,6 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
-
 from .serializers import (
     RegisterSerializer, UserProfileSerializer, LifeItemSerializer, ReminderSerializer,
     TaskSerializer, SubscriptionSerializer, CalendarEventSerializer,
@@ -15,30 +14,23 @@ from .services import analyze_document_image, ExtractionError
 User = get_user_model()
 
 
-class RegisterSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, validators=[validate_password])
-
-    class Meta:
-        model = User
-        fields = ["id", "username", "email", "password"]
-
-    def create(self, validated_data):
-        return User.objects.create_user(
-            username=validated_data["username"],
-            email=validated_data.get("email", ""),
-            password=validated_data["password"],
-        )
+class RegisterView(generics.CreateAPIView):
+    """POST /api/auth/register/ — public, creates a new user.
+    Login itself is handled by SimpleJWT's built-in token endpoints
+    (see urls.py: /api/auth/login/ and /api/auth/refresh/)."""
+    queryset = User.objects.all()
+    serializer_class = RegisterSerializer
+    permission_classes = [permissions.AllowAny]
 
 
-class UserProfileSerializer(serializers.ModelSerializer):
-    """Used by GET/PATCH /api/auth/me/ — lets a user view and edit
-    their own basic info. Username is intentionally read-only (it's
-    the login identifier); email/first_name/last_name are editable."""
+class UserProfileView(generics.RetrieveUpdateAPIView):
+    """GET/PATCH /api/auth/me/ — the logged-in user's own profile.
+    Used by the app's Settings screen."""
+    serializer_class = UserProfileSerializer
+    permission_classes = [permissions.IsAuthenticated]
 
-    class Meta:
-        model = User
-        fields = ["id", "username", "email", "first_name", "last_name"]
-        read_only_fields = ["id", "username"]
+    def get_object(self):
+        return self.request.user
 
 
 class UserScopedModelViewSet(viewsets.ModelViewSet):
@@ -98,5 +90,3 @@ class CaptureAnalyzeView(APIView):
             )
         except ExtractionError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
-
-        return Response(result, status=status.HTTP_200_OK)
