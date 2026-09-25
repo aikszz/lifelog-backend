@@ -7,12 +7,15 @@ from .models import LifeItem, ExtractedData, Reminder, Task, Subscription, Calen
 User = get_user_model()
 
 
-class RegisterSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, validators=[validate_password])
+class UserProfileSerializer(serializers.ModelSerializer):
+    """Used by GET/PATCH /api/auth/me/ — lets a user view and edit
+    their own basic info. Username is intentionally read-only (it's
+    the login identifier); email/first_name/last_name are editable."""
 
     class Meta:
         model = User
-        fields = ["id", "username", "email", "password"]
+        fields = ["id", "username", "email", "first_name", "last_name"]
+        read_only_fields = ["id", "username"]
 
     def create(self, validated_data):
         return User.objects.create_user(

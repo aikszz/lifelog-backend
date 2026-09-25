@@ -5,13 +5,24 @@ from rest_framework.views import APIView
 
 from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
 from .serializers import (
-    RegisterSerializer, LifeItemSerializer, ReminderSerializer,
+    RegisterSerializer, UserProfileSerializer, LifeItemSerializer, ReminderSerializer,
     TaskSerializer, SubscriptionSerializer, CalendarEventSerializer,
     CaptureAnalyzeSerializer,
 )
 from .services import analyze_document_image, ExtractionError
 
 User = get_user_model()
+
+class UserProfileView(generics.RetrieveUpdateAPIView):
+    """GET/PATCH /api/auth/me/ — the logged-in user's own profile.
+    Used by the app's Settings screen."""
+    serializer_class = UserProfileSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_object(self):
+        return self.request.user
+
+
 
 
 class RegisterView(generics.CreateAPIView):
