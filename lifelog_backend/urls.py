@@ -6,8 +6,7 @@ from django.conf.urls.static import static
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", include("api.urls")),
-    path("auth/register/", RegisterView.as_view(), name="register"),
-    path("auth/me/", UserProfileView.as_view(), name="user-profile"),
+
 ]
 
 if settings.DEBUG:

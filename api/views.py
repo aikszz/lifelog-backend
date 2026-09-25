@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
+
 from .serializers import (
     RegisterSerializer, UserProfileSerializer, LifeItemSerializer, ReminderSerializer,
     TaskSerializer, SubscriptionSerializer, CalendarEventSerializer,
