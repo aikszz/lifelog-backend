@@ -79,7 +79,7 @@ class CaptureAnalyzeView(APIView):
     human-in-the-loop confirmation step real, not just cosmetic.
     """
 
-    def post(self, request):
+        def post(self, request):
         serializer = CaptureAnalyzeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -90,11 +90,5 @@ class CaptureAnalyzeView(APIView):
             )
         except ExtractionError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
-        except Exception as exc:  # TEMPORARY — reveals the real cause; remove once fixed
-            import traceback
-            return Response(
-                {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
 
         return Response(result, status=status.HTTP_200_OK)
