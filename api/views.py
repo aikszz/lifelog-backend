@@ -79,7 +79,7 @@ class CaptureAnalyzeView(APIView):
     human-in-the-loop confirmation step real, not just cosmetic.
     """
 
-        def post(self, request):
+    def post(self, request):
         serializer = CaptureAnalyzeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
