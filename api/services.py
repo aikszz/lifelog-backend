@@ -63,7 +63,7 @@ def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") ->
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.0-flash",
+            model="gemini-3.8-flash",
             contents=[
                 types.Part.from_bytes(data=image_bytes, mime_type=media_type),
                 "Extract the structured information from this document.",
