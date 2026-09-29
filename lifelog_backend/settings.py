@@ -128,5 +128,5 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=30),
 }
 
-# --- Claude API (server-side only — never exposed to the Flutter app) ---
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+# --- Gemini API (server-side only — never exposed to the Flutter app) ---
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")

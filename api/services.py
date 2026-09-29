@@ -1,16 +1,16 @@
 """
 AI document understanding, per spec section 7: not just OCR — the
 model should read the document AND reason about it (e.g. compute a
-warranty expiration date from "12 months from purchase date").
-
-This calls Claude's vision capability directly with the image, and
-asks for ONLY a JSON object back (no OCR step, no separate NLP step —
-one model call does extraction + reasoning + classification).
+warranty expiration date from "12 months from purchase" + a purchase
+date). Uses Google's Gemini API (vision + JSON mode) — one call does
+extraction + reasoning + classification, no separate OCR step needed.
 """
+import base64
 import json
 
-import anthropic
 from django.conf import settings
+from google import genai
+from google.genai import types
 
 EXTRACTION_SYSTEM_PROMPT = """You are a document-understanding engine for LifeLog, \
 an app that turns paperwork into reminders and tasks.
@@ -20,8 +20,7 @@ notice, etc), extract structured information and reason about implied dates \
 (e.g. "warranty valid for 12 months from purchase" + a purchase date means you \
 must CALCULATE the expiration date yourself).
 
-Respond with ONLY a single JSON object, no other text, no markdown fences, \
-matching exactly this shape:
+Respond with ONLY a single JSON object matching exactly this shape:
 
 {
   "document_type": "string, e.g. 'Electronics Receipt'",
@@ -49,50 +48,35 @@ class ExtractionError(Exception):
 
 
 def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") -> dict:
-    """Send a captured document image to Claude and get back structured
+    """Send a captured document image to Gemini and get back structured
     extraction. Raises ExtractionError on any failure so callers can
     return a clean 502 rather than a raw exception."""
-    if not settings.ANTHROPIC_API_KEY:
-        raise ExtractionError("ANTHROPIC_API_KEY is not configured on the server.")
-
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+    if not settings.GEMINI_API_KEY:
+        raise ExtractionError("GEMINI_API_KEY is not configured on the server.")
 
     try:
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1024,
-            system=EXTRACTION_SYSTEM_PROMPT,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": image_base64,
-                            },
-                        },
-                        {
-                            "type": "text",
-                            "text": "Extract the structured information from this document.",
-                        },
-                    ],
-                }
+        image_bytes = base64.b64decode(image_base64)
+    except Exception as exc:
+        raise ExtractionError(f"Invalid image data: {exc}") from exc
+
+    client = genai.Client(api_key=settings.GEMINI_API_KEY)
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-flash-latest",
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type=media_type),
+                "Extract the structured information from this document.",
             ],
+            config=types.GenerateContentConfig(
+                system_instruction=EXTRACTION_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+            ),
         )
     except Exception as exc:  # network/auth/API errors
-        raise ExtractionError(f"Claude API request failed: {exc}") from exc
+        raise ExtractionError(f"Gemini API request failed: {exc}") from exc
 
-    text_blocks = [b.text for b in response.content if getattr(b, "type", None) == "text"]
-    raw_text = "".join(text_blocks).strip()
-
-    # Defensive: strip markdown fences if the model added them anyway.
-    if raw_text.startswith("```"):
-        raw_text = raw_text.strip("`")
-        if raw_text.startswith("json"):
-            raw_text = raw_text[4:].strip()
+    raw_text = (response.text or "").strip()
 
     try:
         return json.loads(raw_text)

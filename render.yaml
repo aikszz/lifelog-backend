@@ -18,7 +18,7 @@ services:
         fromDatabase:
           name: lifelog-db
           property: connectionString
-      - key: ANTHROPIC_API_KEY
+      - key: GEMINI_API_KEY
         sync: false   # set manually in Render dashboard — don't commit real keys
       - key: CORS_ALLOWED_ORIGINS
         value: ""     # fill in your deployed frontend origin(s) once you have one
