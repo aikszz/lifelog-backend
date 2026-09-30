@@ -4,13 +4,44 @@ model should read the document AND reason about it (e.g. compute a
 warranty expiration date from "12 months from purchase" + a purchase
 date). Uses Google's Gemini API (vision + JSON mode) — one call does
 extraction + reasoning + classification, no separate OCR step needed.
+
+Resilience: temporary Gemini errors (503 overloaded, 429 rate limit, etc.)
+are retried with exponential backoff, then the request falls back to the
+next model in MODEL_CHAIN.
 """
 import base64
 import json
+import logging
+import random
+import time
 
 from django.conf import settings
 from google import genai
 from google.genai import types
+
+logger = logging.getLogger(__name__)
+
+# Primary model first, then fallbacks. Verify these IDs in Google AI Studio
+# (model names change often).
+MODEL_CHAIN = [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+]
+
+# Substrings that mark an error as temporary and worth retrying.
+RETRYABLE_MARKERS = (
+    "503",
+    "UNAVAILABLE",
+    "429",
+    "RESOURCE_EXHAUSTED",
+    "500",
+    "INTERNAL",
+    "504",
+    "DEADLINE",
+)
+
+RETRIES_PER_MODEL = 3
 
 EXTRACTION_SYSTEM_PROMPT = """You are a document-understanding engine for LifeLog, \
 an app that turns paperwork into reminders and tasks.
@@ -47,6 +78,41 @@ class ExtractionError(Exception):
     pass
 
 
+def _is_retryable(exc: Exception) -> bool:
+    text = str(exc)
+    return any(marker in text for marker in RETRYABLE_MARKERS)
+
+
+def _generate_with_fallback(client, contents, config):
+    """Try each model in MODEL_CHAIN. For each model, retry temporary
+    errors with exponential backoff (1s, 2s, 4s + jitter). Non-temporary
+    errors (bad API key, bad request) are raised immediately."""
+    last_exc = None
+
+    for model in MODEL_CHAIN:
+        for attempt in range(RETRIES_PER_MODEL):
+            try:
+                return client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not _is_retryable(exc):
+                    raise
+                wait = (2 ** attempt) + random.random()
+                logger.warning(
+                    "Gemini %s failed (attempt %d/%d): %s. Retrying in %.1fs",
+                    model, attempt + 1, RETRIES_PER_MODEL, exc, wait,
+                )
+                time.sleep(wait)
+
+        logger.warning("Gemini model %s still unavailable, trying next model.", model)
+
+    raise last_exc
+
+
 def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") -> dict:
     """Send a captured document image to Gemini and get back structured
     extraction. Raises ExtractionError on any failure so callers can
@@ -62,8 +128,8 @@ def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") ->
     client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
     try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
+        response = _generate_with_fallback(
+            client,
             contents=[
                 types.Part.from_bytes(data=image_bytes, mime_type=media_type),
                 "Extract the structured information from this document.",
@@ -74,6 +140,10 @@ def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") ->
             ),
         )
     except Exception as exc:  # network/auth/API errors
+        if _is_retryable(exc):
+            raise ExtractionError(
+                "The AI service is busy right now. Please try again in a moment."
+            ) from exc
         raise ExtractionError(f"Gemini API request failed: {exc}") from exc
 
     raw_text = (response.text or "").strip()
