@@ -46,6 +46,10 @@ class LifeItem(models.Model):
     source_type = models.CharField(max_length=10, choices=SourceType.choices)
     original_file = models.FileField(upload_to="life_items/%Y/%m/", blank=True, null=True)
     summary = models.TextField(blank=True)
+    confidence = models.FloatField(
+        null=True, blank=True,
+        help_text="AI's overall confidence in this extraction, 0.0–1.0. Null for manually-entered items.",
+    )
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.NEEDS_REVIEW)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -46,7 +46,7 @@ class LifeItemSerializer(serializers.ModelSerializer):
         model = LifeItem
         fields = [
             "id", "title", "category", "source_type", "original_file",
-            "summary", "status", "created_at", "updated_at", "extracted_fields",
+            "summary", "confidence", "status", "created_at", "updated_at", "extracted_fields",
         ]
         read_only_fields = ["created_at", "updated_at"]
 
