@@ -5,7 +5,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from .views import (
     RegisterView, UserProfileView, LifeItemViewSet, ReminderViewSet,
     TaskViewSet, SubscriptionViewSet, CalendarEventViewSet,
-    CaptureAnalyzeView,
+    CaptureAnalyzeView, VoiceParseView,
 )
 
 router = DefaultRouter()
@@ -22,5 +22,7 @@ urlpatterns = [
     path("capture/analyze/", CaptureAnalyzeView.as_view(), name="capture-analyze"),
     path("auth/register/", RegisterView.as_view(), name="register"),
     path("auth/me/", UserProfileView.as_view(), name="user-profile"),
+    path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),
     path("", include(router.urls)),
+
 ]

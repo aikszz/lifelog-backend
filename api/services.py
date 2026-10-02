@@ -152,3 +152,56 @@ def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") ->
         return json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise ExtractionError(f"Could not parse AI response as JSON: {exc}") from exc
+
+VOICE_PARSE_SYSTEM_PROMPT = """You are a voice-command parser for LifeLog, an app \
+that turns spoken reminders into tasks.
+
+The user spoke a command like "Remind me to renew my driver's license next month" \
+or "Remind me every six months to change the aircon filter." Extract a task from it.
+
+Respond with ONLY a single JSON object matching exactly this shape:
+
+{
+  "title": "short task title, e.g. 'Renew driver's license'",
+  "category": "one of: receipt, bill, subscription, warranty, contract, \
+appointment, insurance, vehicle, household, education, work, travel, personal, other",
+  "suggested_date": "YYYY-MM-DD or null — compute this from today's date and any \
+relative time mentioned (e.g. 'next month', 'in two weeks'). Today's date is {today}.",
+  "is_recurring": "boolean — true if they mentioned a repeat interval",
+  "recurring_frequency": "one of: weekly, monthly, yearly, null"
+}
+
+If no date was mentioned at all, suggested_date is null. Never fabricate a date \
+that wasn't stated or clearly computable."""
+
+
+def parse_voice_command(text: str) -> dict:
+    """Send transcribed voice text to Gemini and get back a structured
+    task suggestion. Mirrors analyze_document_image's pattern but for
+    text input instead of an image — spec section 8."""
+    if not settings.GEMINI_API_KEY:
+        raise ExtractionError("GEMINI_API_KEY is not configured on the server.")
+
+    import datetime
+    today_str = datetime.date.today().isoformat()
+    prompt = VOICE_PARSE_SYSTEM_PROMPT.replace("{today}", today_str)
+
+    client = genai.Client(api_key=settings.GEMINI_API_KEY)
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.0-flash",
+            contents=[text],
+            config=types.GenerateContentConfig(
+                system_instruction=prompt,
+                response_mime_type="application/json",
+            ),
+        )
+    except Exception as exc:
+        raise ExtractionError(f"Gemini API request failed: {exc}") from exc
+
+    raw_text = (response.text or "").strip()
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ExtractionError(f"Could not parse AI response as JSON: {exc}") from exc

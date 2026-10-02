@@ -7,9 +7,10 @@ from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
 from .serializers import (
     RegisterSerializer, UserProfileSerializer, LifeItemSerializer, ReminderSerializer,
     TaskSerializer, SubscriptionSerializer, CalendarEventSerializer,
-    CaptureAnalyzeSerializer,
+    CaptureAnalyzeSerializer, VoiceParseSerializer,
 )
-from .services import analyze_document_image, ExtractionError
+from .services import analyze_document_image, parse_voice_command, ExtractionError
+
 
 User = get_user_model()
 
@@ -88,6 +89,25 @@ class CaptureAnalyzeView(APIView):
                 image_base64=serializer.validated_data["image_base64"],
                 media_type=serializer.validated_data["media_type"],
             )
+        except ExtractionError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+class VoiceParseView(APIView):
+    """POST /api/voice/parse/
+    Body: { "text": "Remind me to renew my driver's license next month" }
+
+    Sends transcribed voice text to Gemini and returns a structured
+    task suggestion (title, category, suggested date). Spec section 8.
+    """
+
+    def post(self, request):
+        serializer = VoiceParseSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = parse_voice_command(text=serializer.validated_data["text"])
         except ExtractionError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 

@@ -113,3 +113,7 @@ class CaptureAnalyzeSerializer(serializers.Serializer):
     media_type = serializers.ChoiceField(
         choices=["image/jpeg", "image/png", "image/webp"], default="image/jpeg"
     )
+
+class VoiceParseSerializer(serializers.Serializer):
+    """Input for POST /api/voice/parse/ — transcribed speech text."""
+    text = serializers.CharField()
