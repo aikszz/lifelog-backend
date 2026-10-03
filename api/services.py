@@ -14,12 +14,15 @@ import json
 import logging
 import random
 import time
+import logging
+
+
 
 from django.conf import settings
 from google import genai
 from google.genai import types
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("api")
 
 # Primary model first, then fallbacks. Verify these IDs in Google AI Studio
 # (model names change often).
@@ -122,8 +125,9 @@ def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") ->
 
     try:
         image_bytes = base64.b64decode(image_base64)
-    except Exception as exc:
-        raise ExtractionError(f"Invalid image data: {exc}") from exc
+    except Exception as exc:  # network/auth/API errors
+        logger.exception("Gemini API request failed (document analysis)")
+        raise ExtractionError(f"Gemini API request failed: {exc}") from exc
 
     client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
@@ -198,6 +202,7 @@ def parse_voice_command(text: str) -> dict:
             ),
         )
     except Exception as exc:
+        logger.exception("Gemini API request failed (voice parsing)")
         raise ExtractionError(f"Gemini API request failed: {exc}") from exc
 
     raw_text = (response.text or "").strip()
