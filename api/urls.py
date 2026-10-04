@@ -8,7 +8,8 @@ from .account_views import (
     RegisterView, ResendChallengeView, RevokeAllSessionsView, SessionListView,
     SessionRevokeView, TokenRefreshView, TwoFactorConfirmView,
     TwoFactorDisableConfirmView, TwoFactorDisableStartView, TwoFactorSetupView,
-    UserExportView, UserProfileView, UserSettingsView, VerifyRegistrationView,
+    TemporaryAccountListView, UserExportView, UserProfileView, UserSettingsView,
+    VerifyRegistrationView,
 )
 from .views import (
     CalendarEventViewSet, CaptureAnalyzeView, LifeItemViewSet, ReminderViewSet,
@@ -47,6 +48,7 @@ urlpatterns = [
     path("auth/sessions/<uuid:session_id>/", SessionRevokeView.as_view(), name="session-revoke"),
     path("auth/account/", AccountDeleteView.as_view(), name="account-delete"),
     path("auth/export/", UserExportView.as_view(), name="user-export"),
+    path("ops/accounts/", TemporaryAccountListView.as_view(), name="temporary-account-list"),
     path("dashboard/", DashboardView.as_view(), name="dashboard"),
     path("capture/analyze/", CaptureAnalyzeView.as_view(), name="capture-analyze"),
     path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),

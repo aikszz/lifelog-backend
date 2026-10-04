@@ -532,3 +532,52 @@ class AccountAPITests(TestCase):
         self.assertFalse(LifeItem.objects.filter(user_id=self.user.pk).exists())
         self.assertFalse(OutstandingToken.objects.filter(user_id=self.user.pk).exists())
         self.assertTrue(User.objects.filter(pk=other.pk).exists())
+
+
+class TemporaryAccountListTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            username="inventory-user",
+            email="inventory@example.com",
+            password="StrongPassword!42",
+        )
+        AccountProfile.objects.create(user=self.user, email_verified=True)
+
+    @override_settings(ACCOUNT_LIST_EXPORT_TOKEN="")
+    def test_account_export_is_disabled_without_configured_secret(self):
+        response = self.client.get("/api/ops/accounts/")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data["error"]["code"], "account_export_unavailable")
+
+    @override_settings(ACCOUNT_LIST_EXPORT_TOKEN="a-long-temporary-secret")
+    def test_account_export_rejects_missing_or_invalid_secret(self):
+        missing = self.client.get("/api/ops/accounts/")
+        invalid = self.client.get(
+            "/api/ops/accounts/",
+            HTTP_X_ACCOUNT_EXPORT_TOKEN="incorrect",
+        )
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(invalid.status_code, 401)
+        self.assertEqual(missing.data["error"]["code"], "invalid_export_token")
+        self.assertEqual(invalid.data["error"]["code"], "invalid_export_token")
+
+    @override_settings(ACCOUNT_LIST_EXPORT_TOKEN="a-long-temporary-secret")
+    def test_account_export_returns_only_account_inventory_fields(self):
+        response = self.client.get(
+            "/api/ops/accounts/",
+            HTTP_X_ACCOUNT_EXPORT_TOKEN="a-long-temporary-secret",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["accounts"]), 1)
+        account = response.data["accounts"][0]
+        self.assertEqual(account["id"], self.user.pk)
+        self.assertEqual(account["username"], "inventory-user")
+        self.assertEqual(account["email"], "inventory@example.com")
+        self.assertTrue(account["email_verified"])
+        self.assertEqual(set(account), {
+            "id", "username", "email", "is_active", "is_staff",
+            "date_joined", "email_verified",
+        })
+        self.assertNotIn("password", account)
+        self.assertNotIn("token", account)
