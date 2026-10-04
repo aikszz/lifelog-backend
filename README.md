@@ -1,79 +1,67 @@
-# LifeLog Backend — Django + DRF (Phase 2)
+# LifeLog Backend
 
-REST API backend for LifeLog. Handles auth, storing LifeItems/Reminders/
-Tasks/Subscriptions/CalendarEvents, and AI document understanding via
-Claude's vision API (called server-side — no API key ever ships to the app).
+Django REST Framework API for the LifeLog Flutter app. It stores Life Items,
+Tasks, Reminders, Subscriptions, and Calendar Events; provides account and
+settings APIs; and offers server-side AI capture/voice parsing.
 
-## Local setup
+## Local development
 
-```bash
+```powershell
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+.\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-
-cp .env.example .env            # then edit .env and set ANTHROPIC_API_KEY
+Copy-Item .env.example .env
 python manage.py migrate
-python manage.py createsuperuser   # optional, for /admin/
 python manage.py runserver
 ```
 
-API is now live at `http://127.0.0.1:8000/api/`. Admin panel (to eyeball
-captured data while testing) at `http://127.0.0.1:8000/admin/`.
+The example `.env` configures Django's console email backend; verification and
+reset codes appear in the development server output. For SMTP, set
+`EMAIL_BACKEND=django.core.mail.backends.smtp.EmailBackend`,
+`EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`,
+`EMAIL_USE_TLS`, `EMAIL_USE_SSL`, and `DEFAULT_FROM_EMAIL` in the environment.
+Use TLS or SSL according to the provider; do not enable both. Never commit
+SMTP credentials. Delivery errors are surfaced rather than silently ignored.
 
-No `DATABASE_URL` set → falls back to local SQLite automatically, so you
-can start developing with zero database setup.
+No `DATABASE_URL` uses local SQLite. Set it to a PostgreSQL connection URL for
+PostgreSQL. `GEMINI_API_KEY` is optional for AI endpoints and must only be
+configured server-side.
 
-## Endpoints
+## API contract
 
-| Method | Path                        | Purpose                                 |
-|--------|-----------------------------|------------------------------------------|
-| POST   | `/api/auth/register/`       | Create a user                           |
-| POST   | `/api/auth/login/`          | Get JWT access + refresh tokens         |
-| POST   | `/api/auth/refresh/`        | Refresh an expired access token         |
-| POST   | `/api/capture/analyze/`     | Send an image, get AI-extracted fields (does NOT save) |
-| GET/POST | `/api/life-items/`         | List / create captured items            |
-| GET/PATCH/DELETE | `/api/life-items/{id}/` | Read / edit / delete one item      |
-| ...    | `/api/reminders/`, `/api/tasks/`, `/api/subscriptions/`, `/api/calendar-events/` | Standard CRUD, all scoped to the logged-in user |
+See [API_CONTRACT.md](./API_CONTRACT.md) for the Flutter-facing endpoint
+table, exact request/response shapes, authentication requirements, supported
+settings values, error codes, export format, and compatibility notes.
 
-All endpoints except register/login require a `Authorization: Bearer <access_token>` header.
+All data and settings APIs require a Bearer access token. Registration and
+password reset are public. Codes are emailed by Django's configured email
+backend; email verification is mandatory before login. Device sessions are
+revocable and expire after 30 days of inactivity, with activity extending the
+expiry. Email-code two-factor authentication is available; TOTP is not
+implemented.
 
-### Example: the capture → confirm flow against this API
+Reminders are stored and can be listed for client-side notification
+synchronization. The backend does not schedule or send device push
+notifications.
 
-1. Flutter app takes a photo, base64-encodes it.
-2. `POST /api/capture/analyze/` with `{ "image_base64": "..." }` → Claude
-   returns structured JSON (document type, dates, amount, category, etc).
-3. App shows this in the "AI Found" confirmation sheet (already built in
-   Phase 1's Capture screen) — user can edit before saving.
-4. On Confirm, app calls `POST /api/life-items/` with the (possibly
-   edited) fields to actually persist it.
+## Deployment
 
-This matches the spec's "never silently save based on uncertain AI
-extraction" requirement (section 3, Step 4) — analysis and saving are
-two separate calls.
+Apply migrations during deployment with `python manage.py migrate`. Configure
+`SECRET_KEY` (unique, at least 32 characters), `DATABASE_URL`, allowed hosts, and SMTP environment variables
+through the hosting provider's secret/environment settings. The Render
+blueprint declares the required mail environment variables but intentionally
+does not contain credentials. Set these before allowing user registration or
+password resets.
 
-## Deploying to Render (free tier)
+Profile photos and Life Item uploads use local media storage by default. Use a
+persistent/object storage backend before relying on uploads in deployments
+with ephemeral disks.
 
-1. Push this backend folder to its own GitHub repo (or a subfolder of
-   your monorepo — set Render's "Root Directory" accordingly).
-2. In Render: **New > Blueprint**, point it at the repo — it reads
-   `render.yaml` and provisions both the web service and a free Postgres
-   database automatically.
-3. In the Render dashboard, set `ANTHROPIC_API_KEY` manually (left out of
-   the blueprint on purpose so it's never committed to git).
-4. Once deployed, Render gives you a URL like
-   `https://lifelog-backend.onrender.com` — point the Flutter app's API
-   base URL at that.
+## Existing clients/accounts
 
-**Free-tier notes:** Render's free web service spins down after 15 min of
-inactivity (first request after that takes ~30-60s to wake up), and the
-free Postgres database expires after 90 days unless upgraded. Fine for
-development/demo; revisit before relying on this for real users.
-
-## Next steps
-
-- Wire the Flutter app's Capture screen to actually call `/api/capture/analyze/`
-  instead of showing mocked data, and Confirm to `POST /api/life-items/`
-- Add push notifications (currently reminders are just DB rows — nothing
-  triggers a device notification yet)
-- Swap local media storage for S3/Cloudinary before relying on file
-  uploads in production (Render's free-tier disk is ephemeral)
+Successful resource routes remain in place. Existing JWTs without a device
+session are no longer accepted and require a fresh sign-in. Previously
+registered accounts must verify their email once; `/api/auth/email/verification/resend/`
+allows them to request that verification without being logged in. Email changes
+now require verification through the dedicated change-email flow instead of
+PATCHing `/api/auth/me/`.
