@@ -9,13 +9,13 @@ token returned by `/auth/refresh/`.
 
 | Method | Route | Request example | Response example | Authentication |
 |---|---|---|---|---|
-| POST | `/auth/register/` | `{"username":"alex","email":"alex@example.com","password":"..."}` | `201 {"id":7,"email":"alex@example.com","email_verified":false,"verification_required":true,"challenge_id":"<uuid>"}` | Public |
-| POST | `/auth/email/verify/` | `{"challenge_id":"<uuid>","code":"123456"}` for registration, or `{"email":"alex@example.com","code":"123456"}` after email-based resend | `{"email_verified":true}` | Public; code required |
+| POST | `/auth/register/` | `{"name":"Alex","email":"alex@example.com","password":"...","confirm_password":"...","device_id":"pixel-8","device_name":"Pixel 8","client_type":"mobile"}` | `201 {"id":7,"email":"alex@example.com","email_verified":false,"verification_required":true,"challenge_id":"<uuid>","client_type":"mobile"}` | Public |
+| POST | `/auth/email/verify/` | `{"challenge_id":"<uuid>","code":"123456"}` for registration, or `{"email":"alex@example.com","code":"123456"}` after email-based resend | `200 {"access":"<jwt>","refresh":"<opaque-random-token>"}` | Public; code required |
 | POST | `/auth/email/verification/resend/` | `{"email":"alex@example.com"}` | `{"message":"If the account needs verification, a code has been sent."}` | Public; response does not reveal account existence |
 | POST | `/auth/code/resend/` | `{"challenge_id":"<uuid>"}` | `202 {"challenge_id":"<uuid>","expires_in_seconds":600}` | Public; UUID from a previously issued challenge |
-| POST | `/auth/login/` | `{"username":"alex","password":"...","device_id":"pixel-8","device_name":"Pixel 8"}` | `200 {"access":"<jwt>","refresh":"<jwt>"}` or `202 {"verification_required":true,"challenge_id":"<uuid>","purpose":"login_verification","email":"alex@example.com"}` | Public |
-| POST | `/auth/login/verify/` | `{"challenge_id":"<uuid>","code":"123456"}` | `{"access":"<jwt>","refresh":"<jwt>"}` | Public; code required |
-| POST | `/auth/refresh/` | `{"refresh":"<jwt>"}` | `{"access":"<jwt>","refresh":"<rotated-jwt>"}` | Public; refresh token required |
+| POST | `/auth/login/` | `{"email":"alex@example.com","password":"...","device_id":"pixel-8","device_name":"Pixel 8","client_type":"mobile"}` (legacy `username` is also accepted) | `200 {"access":"<jwt>","refresh":"<opaque-random-token>"}` or `202 {"verification_required":true,"challenge_id":"<uuid>","purpose":"login","email":"alex@example.com","client_type":"mobile"}` | Public |
+| POST | `/auth/login/verify/` | `{"challenge_id":"<uuid>","code":"123456","client_type":"mobile"}` | `200 {"access":"<jwt>","refresh":"<opaque-random-token>"}` | Public; code required |
+| POST | `/auth/refresh/` | `{"refresh":"<opaque-random-token>"}` (web may send the HttpOnly cookie) | `{"access":"<jwt>","refresh":"<rotated-opaque-random-token>"}` (web refresh is in the cookie) | Public; refresh token required |
 | POST | `/auth/password-reset/` | `{"email":"alex@example.com"}` | `{"message":"If an account with that email exists, a reset code has been sent."}` | Public; response is identical whether the account exists |
 | POST | `/auth/password-reset/confirm/` | `{"email":"alex@example.com","code":"123456","new_password":"..."}` | `{"password_reset":true}` | Public; code required |
 | POST | `/auth/password/change/` | `{"current_password":"...","new_password":"..."}` | `{"password_changed":true,"sessions_revoked":true}` | Bearer |
@@ -63,11 +63,21 @@ values `0` (Monday) through `6` (Sunday), `date_format` values
 `appearance` values `light`, `dark`, or `system`. Set both quiet-hours values
 or neither.
 
-Deleting an account cascades through the user's profile, sessions, challenges,
-Life Items, extracted fields, tasks, reminders, subscriptions, and calendar
-events; profile-photo and Life Item uploaded files are also deleted. Other
-users' records are not affected. Export includes only the authenticated user's
-data.
+Additional account actions:
+
+| Method | Route | Request | Response | Authentication |
+|---|---|---|---|---|
+| POST | `/auth/logout/` | `{}` | `{"logged_out":true}` | Authenticated; revokes this device session |
+| POST | `/auth/logout-all/` or `/auth/sessions/revoke-all/` | `{}` | `{"revoked_sessions":2}` | Authenticated; revokes all sessions, including current |
+| POST | `/auth/account/restore/` | `{"email":"alex@example.com","password":"...","client_type":"mobile"}` | `200` with access and refresh tokens | Public; password required, within 30-day restore window |
+
+Account deletion is initially a reversible soft deletion: it deactivates the
+account, revokes its sessions, and starts a 30-day restore window. During that
+window the account's records remain stored and the email cannot be reused.
+After the window, `purge_expired_deleted_accounts` permanently deletes the
+account and its cascading profile, sessions, challenges, Life Items, extracted
+fields, tasks, reminders, subscriptions, and calendar events. Other users'
+records are not affected. Export includes only the authenticated user's data.
 
 ## Dashboard and existing records
 
@@ -146,3 +156,21 @@ placed in query parameters, source control, screenshots, or application logs.
   after the session-aware authentication migration; users must sign in again.
 - Refresh rotates refresh tokens. Clients must replace the stored refresh
   token with the one returned by each successful refresh.
+
+## Migration and deployment safety
+
+Migration files `api/migrations/0005_accountprofile_deleted_at_and_more.py`
+and `0006_emailcode_device_id_emailcode_device_name.py` are additive and
+compatible with SQLite and PostgreSQL. The data migration marks existing
+accounts active and email-verified, and sets their last activity to migration
+time so existing users are not immediately challenged for inactivity. It
+normalizes emails only when doing so will not alter an existing
+case-insensitive duplicate group. No unique lower(email) index is installed
+until all duplicate groups are reviewed and resolved.
+
+Before deployment, back up the database, check duplicates read-only with
+`python manage.py check_auth_email_duplicates`, and inspect migration/table
+counts on a copy. Apply migrations manually only after review and backup; do
+not add `migrate` to Render's build or start command. Example PowerShell
+commands for a local SQLite copy and manual Render command guidance are in
+the README. Do not set a production `DATABASE_URL` when testing a copy.
