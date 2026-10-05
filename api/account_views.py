@@ -1,6 +1,8 @@
+import hmac
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, password_validation
 from django.core.files.storage import default_storage
 from django.db import transaction
@@ -508,6 +510,51 @@ class UserExportView(APIView):
         })
         response["Content-Disposition"] = 'attachment; filename="lifelog-export.json"'
         return response
+
+
+class TemporaryAccountListView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        expected_token = settings.ACCOUNT_LIST_EXPORT_TOKEN
+        provided_token = request.headers.get("X-Account-Export-Token", "")
+        if not expected_token:
+            raise AccountAPIError(
+                "account_export_unavailable",
+                "The temporary account export is not configured.",
+                status_code=503,
+            )
+        if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+            raise AccountAPIError(
+                "invalid_export_token",
+                "A valid account export token is required.",
+                status_code=401,
+            )
+
+        accounts = User.objects.order_by("pk").values(
+            "id",
+            "username",
+            "email",
+            "is_active",
+            "is_staff",
+            "date_joined",
+            "account_profile__email_verified",
+        )
+        return Response({
+            "accounts": [
+                {
+                    "id": account["id"],
+                    "username": account["username"],
+                    "email": account["email"],
+                    "is_active": account["is_active"],
+                    "is_staff": account["is_staff"],
+                    "date_joined": account["date_joined"],
+                    "email_verified": account["account_profile__email_verified"],
+                }
+                for account in accounts
+            ]
+        })
 
 
 class DashboardView(APIView):

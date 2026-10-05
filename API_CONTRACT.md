@@ -51,6 +51,7 @@ authentication is implemented.
 | POST | `/auth/sessions/revoke-all/` | `{}` | `{"revoked_sessions":2}` | Bearer; revokes the current session too |
 | GET | `/auth/export/` | No body | Download `lifelog-export.json`; top-level shape: `{"format":"lifelog-json-v1","exported_at":"...","data":{...}}` | Bearer |
 | DELETE | `/auth/account/` | `{"password":"..."}` | `204` | Bearer plus password confirmation |
+| GET | `/ops/accounts/` | Header `X-Account-Export-Token: <temporary-secret>` | `{"accounts":[{"id":7,"username":"alex","email":"alex@example.com","is_active":true,"is_staff":false,"date_joined":"...","email_verified":true}]}` | Temporary credential header; endpoint returns `503` if the environment secret is unset |
 
 `/auth/me/` accepts `bio` (maximum 500 characters), first and last name, and
 an image upload. Email is read-only there and must be changed using the
@@ -121,6 +122,15 @@ use DRF's field-keyed form, for example
 `{"time_zone":["Enter a valid IANA time zone."]}`.
 Email-backend failures return `email_delivery_failed` (503) and are logged by
 the API; the code is not stored when delivery fails.
+
+`GET /ops/accounts/` is a temporary, non-frontend endpoint for one-time
+account inventory. Configure a unique high-entropy `ACCOUNT_LIST_EXPORT_TOKEN`
+in Render, call it only over HTTPS using the `X-Account-Export-Token` header,
+then immediately clear the Render variable and remove this endpoint. The
+response never contains password hashes, challenge codes, tokens, or profile
+data beyond email-verification status. The endpoint does not require JWT
+authentication; the dedicated secret is its sole credential and must not be
+placed in query parameters, source control, screenshots, or application logs.
 
 ## Compatibility notes
 
