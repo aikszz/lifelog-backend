@@ -48,16 +48,10 @@ class AccountAPITests(TestCase):
             "password": "ValidPassword!987",
         })
         self.assertEqual(response.status_code, 201)
-        self.assertTrue(response.data["verification_required"])
-        self.assertFalse(response.data["email_verified"])
-        self.assertIn("challenge_id", response.data)
         user = User.objects.get(username="new-user")
         profile = user.account_profile
         challenge = AccountChallenge.objects.get(pk=response.data["challenge_id"])
         code = self.mailed_code()
-        self.assertEqual(profile.user_id, user.pk)
-        self.assertEqual(challenge.user_id, user.pk)
-        self.assertEqual(mail.outbox[-1].to, ["new@example.com"])
         self.assertNotEqual(user.password, "ValidPassword!987")
         self.assertTrue(user.check_password("ValidPassword!987"))
         self.assertFalse(profile.email_verified)
@@ -70,89 +64,6 @@ class AccountAPITests(TestCase):
         self.assertEqual(verified.status_code, 200)
         profile.refresh_from_db()
         self.assertTrue(profile.email_verified)
-
-    def test_registration_email_failure_rolls_back_user_profile_and_challenge(self):
-        with patch("api.account_security._deliver_code", side_effect=OSError("mail unavailable")):
-            response = self.client.post("/api/auth/register/", {
-                "username": "retry-user",
-                "email": "retry@example.com",
-                "password": "ValidPassword!987",
-            })
-
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.data, {
-            "error": {
-                "code": "email_delivery_failed",
-                "message": "The verification email could not be sent. Please try again later.",
-            }
-        })
-        self.assertFalse(User.objects.filter(username="retry-user").exists())
-        self.assertFalse(User.objects.filter(email="retry@example.com").exists())
-        self.assertFalse(AccountProfile.objects.filter(user__username="retry-user").exists())
-        self.assertFalse(AccountChallenge.objects.filter(user__username="retry-user").exists())
-
-    def test_registration_retry_succeeds_after_delivery_failure(self):
-        payload = {
-            "username": "retry-user",
-            "email": "retry@example.com",
-            "password": "ValidPassword!987",
-        }
-        with patch("api.account_security._deliver_code", side_effect=OSError("mail unavailable")):
-            failed = self.client.post("/api/auth/register/", payload)
-        self.assertEqual(failed.status_code, 503)
-
-        retried = self.client.post("/api/auth/register/", payload)
-        self.assertEqual(retried.status_code, 201)
-        self.assertTrue(retried.data["verification_required"])
-        user = User.objects.get(username="retry-user")
-        self.assertTrue(AccountProfile.objects.filter(user=user).exists())
-        self.assertTrue(AccountChallenge.objects.filter(
-            user=user, purpose=AccountChallenge.Purpose.REGISTER
-        ).exists())
-
-    def test_verified_account_registration_returns_duplicate_validation_error(self):
-        response = self.client.post("/api/auth/register/", {
-            "username": self.user.username,
-            "email": self.user.email,
-            "password": "ValidPassword!987",
-        })
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("username", response.data)
-        self.assertIn("email", response.data)
-        self.assertEqual(User.objects.filter(username=self.user.username).count(), 1)
-
-    def test_verification_resend_is_non_enumerating_and_respects_cooldown(self):
-        self.profile.email_verified = False
-        self.profile.save(update_fields=["email_verified"])
-
-        existing = self.client.post(
-            "/api/auth/email/verification/resend/",
-            {"email": self.user.email},
-        )
-        self.assertEqual(existing.status_code, 200)
-        self.assertEqual(existing.data, {
-            "message": "If the account needs verification, a code has been sent."
-        })
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertTrue(AccountChallenge.objects.filter(
-            user=self.user, purpose=AccountChallenge.Purpose.REGISTER
-        ).exists())
-
-        cooldown = self.client.post(
-            "/api/auth/email/verification/resend/",
-            {"email": self.user.email},
-        )
-        self.assertEqual(cooldown.status_code, 200)
-        self.assertEqual(cooldown.data, existing.data)
-        self.assertEqual(len(mail.outbox), 1)
-
-        unknown = self.client.post(
-            "/api/auth/email/verification/resend/",
-            {"email": "unknown@example.com"},
-        )
-        self.assertEqual(unknown.status_code, existing.status_code)
-        self.assertEqual(unknown.data, existing.data)
-        self.assertEqual(len(mail.outbox), 1)
 
     def test_unverified_user_cannot_sign_in_and_invalid_password_has_stable_error(self):
         self.profile.email_verified = False

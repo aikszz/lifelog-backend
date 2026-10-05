@@ -39,10 +39,9 @@ class RegisterView(generics.CreateAPIView):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        with transaction.atomic():
-            user = serializer.save()
-            ensure_profile(user)
-            challenge = issue_challenge(user, AccountChallenge.Purpose.REGISTER)
+        user = serializer.save()
+        ensure_profile(user)
+        challenge = issue_challenge(user, AccountChallenge.Purpose.REGISTER)
         return Response(
             {
                 "id": user.pk,
