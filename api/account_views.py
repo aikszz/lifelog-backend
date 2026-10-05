@@ -3,26 +3,30 @@ from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.contrib.auth import get_user_model, password_validation
-from django.middleware.csrf import CsrfViewMiddleware, get_token
+from django.contrib.auth import authenticate, get_user_model, password_validation
+from django.core.files.storage import default_storage
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import generics, permissions, serializers, status
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 
 from .account_security import (
-    AccountAPIError, create_device_session, ensure_profile, issue_challenge,
+    AccountAPIError, SESSION_INACTIVITY, create_device_session, ensure_profile, issue_challenge,
     issue_tokens, verify_challenge,
 )
-from . import auth_service
 from .models import (
-    AccountChallenge, AccountProfile, CalendarEvent, DeviceSession, EmailCode,
-    LifeItem, Reminder, Subscription, Task,
+    AccountChallenge, AccountProfile, CalendarEvent, DeviceSession, LifeItem,
+    Reminder, Subscription, Task,
 )
 from .serializers import (
     AccountSettingsSerializer, CalendarEventSerializer, DeviceSessionSerializer,
-    LifeItemSerializer, ReminderSerializer,
+    LifeItemSerializer, ReminderSerializer, RegisterSerializer,
     SubscriptionSerializer, TaskSerializer, UserProfileSerializer,
 )
 
@@ -30,61 +34,39 @@ User = get_user_model()
 
 
 class RegisterView(generics.CreateAPIView):
+    queryset = User.objects.all()
+    serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
 
-    def post(self, request):
-        serializer = RegistrationInputSerializer(data=request.data)
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        validated = serializer.validated_data
-        result = auth_service.register_account(
-            name=validated["name"],
-            email=validated["email"],
-            password=validated["password"],
-            request=request,
-            device_id=validated.get("device_id", ""),
-            device_name=validated.get("device_name", ""),
+        with transaction.atomic():
+            user = serializer.save()
+            ensure_profile(user)
+            challenge = issue_challenge(user, AccountChallenge.Purpose.REGISTER)
+        return Response(
+            {
+                "id": user.pk,
+                "email": user.email,
+                "email_verified": False,
+                "verification_required": True,
+                "challenge_id": challenge.pk,
+            },
+            status=status.HTTP_201_CREATED,
         )
-        result["client_type"] = validated["client_type"]
-        return Response(result, status=status.HTTP_201_CREATED)
-
-
-class RegistrationInputSerializer(serializers.Serializer):
-    name = serializers.CharField(max_length=150)
-    email = serializers.EmailField()
-    password = serializers.CharField(write_only=True)
-    confirm_password = serializers.CharField(write_only=True)
-    device_id = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    device_name = serializers.CharField(required=False, allow_blank=True, max_length=100)
-    client_type = serializers.ChoiceField(choices=["web", "mobile"], default="mobile")
-
-    def validate(self, attrs):
-        if attrs["password"] != attrs["confirm_password"]:
-            raise serializers.ValidationError({"confirm_password": ["Passwords do not match."]})
-        return attrs
 
 
 class LoginInputSerializer(serializers.Serializer):
-    email = serializers.EmailField(required=False)
-    username = serializers.CharField(required=False)
+    username = serializers.CharField()
     password = serializers.CharField(write_only=True)
     device_id = serializers.CharField(required=False, allow_blank=True, max_length=255)
     device_name = serializers.CharField(required=False, allow_blank=True, max_length=100)
-    client_type = serializers.ChoiceField(choices=["web", "mobile"], default="mobile")
-
-    def validate(self, attrs):
-        if not attrs.get("email") and not attrs.get("username"):
-            raise serializers.ValidationError({"email": ["Enter your email address."]})
-        if attrs.get("email") and attrs.get("username"):
-            raise serializers.ValidationError("Provide email or username, not both.")
-        return attrs
 
 
 class ChallengeCodeSerializer(serializers.Serializer):
     challenge_id = serializers.UUIDField()
     code = serializers.RegexField(r"^\d{6}$")
-    client_type = serializers.ChoiceField(choices=["web", "mobile"], default="mobile")
-    device_id = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    device_name = serializers.CharField(required=False, allow_blank=True, max_length=100)
 
 
 class ChallengeIdSerializer(serializers.Serializer):
@@ -95,9 +77,6 @@ class EmailVerificationSerializer(serializers.Serializer):
     challenge_id = serializers.UUIDField(required=False)
     email = serializers.EmailField(required=False)
     code = serializers.RegexField(r"^\d{6}$")
-    client_type = serializers.ChoiceField(choices=["web", "mobile"], default="mobile")
-    device_id = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    device_name = serializers.CharField(required=False, allow_blank=True, max_length=100)
 
     def validate(self, attrs):
         if ("challenge_id" in attrs) == ("email" in attrs):
@@ -109,66 +88,54 @@ class EmailInputSerializer(serializers.Serializer):
     email = serializers.EmailField()
 
 
-def _auth_token_response(tokens, request, *, client_type="mobile", status_code=status.HTTP_200_OK):
-    response_data = {"access": tokens["access"]}
-    response = Response(response_data, status=status_code)
-    if client_type == "web":
-        response.set_cookie(
-            "refresh_token",
-            tokens["refresh"],
-            max_age=30 * 24 * 60 * 60,
-            httponly=True,
-            secure=not settings.DEBUG,
-            samesite="Lax",
-            path="/api/auth/",
-        )
-        csrf_token = get_token(request._request)
-        response.set_cookie(
-            settings.CSRF_COOKIE_NAME,
-            csrf_token,
-            max_age=30 * 24 * 60 * 60,
-            httponly=False,
-            secure=not settings.DEBUG,
-            samesite="Lax",
-            path="/",
-        )
-    else:
-        response.data["refresh"] = tokens["refresh"]
-    return response
-
-
-def _enforce_cookie_csrf(request):
-    if not request.COOKIES.get("refresh_token"):
-        return
-    middleware = CsrfViewMiddleware(lambda _request: None)
-    middleware.process_request(request)
-    rejected = middleware.process_view(request, lambda _request: None, (), {})
-    if rejected is not None:
-        raise AccountAPIError("csrf_failed", "CSRF validation failed.", status_code=403)
-
-
 class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
         serializer = LoginInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        validated = serializer.validated_data
-        result = auth_service.login_account(
-            email=validated.get("email", ""),
-            username=validated.get("username", ""),
-            password=validated["password"],
-            request=request,
-            device_id=validated.get("device_id", ""),
-            device_name=validated.get("device_name", ""),
-        )
-        if result.get("verification_required"):
-            result["client_type"] = validated["client_type"]
-            return Response(result, status=status.HTTP_202_ACCEPTED)
-        return _auth_token_response(
-            result,
+        user = authenticate(
             request,
-            client_type=validated["client_type"],
+            username=serializer.validated_data["username"],
+            password=serializer.validated_data["password"],
+        )
+        if user is None:
+            raise AccountAPIError("invalid_credentials", "The username or password is incorrect.", 401)
+
+        profile = ensure_profile(user)
+        if not profile.email_verified:
+            raise AccountAPIError(
+                "email_unverified",
+                "Verify your email address before signing in.",
+                403,
+            )
+
+        device = {
+            "device_id": serializer.validated_data.get("device_id", ""),
+            "device_name": serializer.validated_data.get("device_name", ""),
+        }
+        if profile.two_factor_enabled:
+            purpose = AccountChallenge.Purpose.LOGIN_2FA
+        elif (
+            profile.last_activity_at is not None
+            and timezone.now() - profile.last_activity_at > timedelta(days=30)
+        ):
+            purpose = AccountChallenge.Purpose.LOGIN_VERIFICATION
+        else:
+            session = create_device_session(user, **device)
+            profile.last_activity_at = session.last_activity_at
+            profile.save(update_fields=["last_activity_at"])
+            return Response(issue_tokens(user, session))
+
+        challenge = issue_challenge(user, purpose, **device)
+        return Response(
+            {
+                "verification_required": True,
+                "challenge_id": challenge.pk,
+                "purpose": purpose,
+                "email": user.email,
+            },
+            status=status.HTTP_202_ACCEPTED,
         )
 
 
@@ -179,44 +146,20 @@ class VerifyRegistrationView(APIView):
         serializer = EmailVerificationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         if "challenge_id" in serializer.validated_data:
-            email_code = EmailCode.objects.filter(
-                pk=serializer.validated_data["challenge_id"],
-                purpose=EmailCode.Purpose.SIGNUP,
-            ).first()
-            if email_code:
-                tokens = auth_service.confirm_signup(
-                    email_code.pk,
-                    serializer.validated_data["code"],
-                    request,
-                    device_id=(
-                        serializer.validated_data.get("device_id", "")
-                        or email_code.device_id
-                    ),
-                    device_name=(
-                        serializer.validated_data.get("device_name", "")
-                        or email_code.device_name
-                    ),
-                )
-                return _auth_token_response(
-                    tokens,
-                    request,
-                    client_type=serializer.validated_data["client_type"],
-                )
             challenge = _get_challenge(
                 serializer.validated_data["challenge_id"],
                 AccountChallenge.Purpose.REGISTER,
             )
         else:
-            tokens = auth_service.confirm_signup_by_email(
-                serializer.validated_data["email"],
-                serializer.validated_data["code"],
-                request,
+            user = User.objects.filter(email__iexact=serializer.validated_data["email"]).first()
+            challenge = (
+                AccountChallenge.objects.filter(user=user, purpose=AccountChallenge.Purpose.REGISTER)
+                .order_by("-created_at")
+                .first()
+                if user is not None else None
             )
-            return _auth_token_response(
-                tokens,
-                request,
-                client_type=serializer.validated_data["client_type"],
-            )
+            if challenge is None:
+                raise AccountAPIError("invalid_code", "The verification code is invalid or expired.", 400)
         verify_challenge(challenge, serializer.validated_data["code"])
         profile = ensure_profile(challenge.user)
         profile.email_verified = True
@@ -231,22 +174,6 @@ class ResendChallengeView(APIView):
     def post(self, request):
         serializer = ChallengeIdSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        email_code = EmailCode.objects.filter(pk=serializer.validated_data["challenge_id"]).first()
-        if email_code:
-            if email_code.purpose not in (EmailCode.Purpose.SIGNUP, EmailCode.Purpose.LOGIN):
-                raise AccountAPIError("invalid_code", "The verification request is invalid or expired.", 400)
-            renewed = auth_service.issue_email_code(
-                email_code.user,
-                email_code.purpose,
-                request,
-                pending_email=email_code.pending_email,
-                device_id=email_code.device_id,
-                device_name=email_code.device_name,
-            )
-            return Response(
-                {"challenge_id": str(renewed.pk), "expires_in_seconds": 600},
-                status=status.HTTP_202_ACCEPTED,
-            )
         challenge = AccountChallenge.objects.filter(pk=serializer.validated_data["challenge_id"]).first()
         if challenge is None or challenge.purpose == AccountChallenge.Purpose.PASSWORD_RESET:
             raise AccountAPIError("invalid_code", "The verification request is invalid or expired.", 400)
@@ -269,7 +196,13 @@ class EmailVerificationResendView(APIView):
     def post(self, request):
         serializer = EmailInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        auth_service.resend_signup_code(serializer.validated_data["email"], request)
+        user = User.objects.filter(email__iexact=serializer.validated_data["email"]).first()
+        if user is not None and not ensure_profile(user).email_verified:
+            try:
+                issue_challenge(user, AccountChallenge.Purpose.REGISTER)
+            except AccountAPIError as exc:
+                if exc.api_code != "resend_cooldown":
+                    raise
         return Response(
             {"message": "If the account needs verification, a code has been sent."},
             status=status.HTTP_200_OK,
@@ -282,21 +215,23 @@ class PasswordResetRequestView(APIView):
     def post(self, request):
         serializer = EmailInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        result = auth_service.request_password_reset(serializer.validated_data["email"], request)
-        return Response(result, status=status.HTTP_200_OK)
+        user = User.objects.filter(email__iexact=serializer.validated_data["email"]).first()
+        if user is not None and ensure_profile(user).email_verified:
+            try:
+                issue_challenge(user, AccountChallenge.Purpose.PASSWORD_RESET)
+            except AccountAPIError as exc:
+                if exc.api_code != "resend_cooldown":
+                    raise
+        return Response(
+            {"message": "If an account with that email exists, a reset code has been sent."},
+            status=status.HTTP_200_OK,
+        )
 
 
 class PasswordResetConfirmSerializer(serializers.Serializer):
     email = serializers.EmailField()
-    challenge_id = serializers.UUIDField(required=False)
     code = serializers.RegexField(r"^\d{6}$")
-    new_password = serializers.CharField(write_only=True)
-    confirm_password = serializers.CharField(write_only=True, required=False)
-
-    def validate(self, attrs):
-        if attrs.get("confirm_password") and attrs["new_password"] != attrs["confirm_password"]:
-            raise serializers.ValidationError({"confirm_password": ["Passwords do not match."]})
-        return attrs
+    new_password = serializers.CharField(write_only=True, validators=[password_validation.validate_password])
 
 
 class PasswordResetConfirmView(APIView):
@@ -305,12 +240,20 @@ class PasswordResetConfirmView(APIView):
     def post(self, request):
         serializer = PasswordResetConfirmSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        auth_service.confirm_password_reset(
-            serializer.validated_data["email"],
-            serializer.validated_data.get("challenge_id"),
-            serializer.validated_data["code"],
-            serializer.validated_data["new_password"],
-        )
+        user = User.objects.filter(email__iexact=serializer.validated_data["email"]).first()
+        challenge = None
+        if user is not None:
+            challenge = AccountChallenge.objects.filter(
+                user=user, purpose=AccountChallenge.Purpose.PASSWORD_RESET
+            ).order_by("-created_at").first()
+        if challenge is None:
+            raise AccountAPIError("invalid_code", "The verification code is invalid or expired.", 400)
+        verify_challenge(challenge, serializer.validated_data["code"])
+        with transaction.atomic():
+            user.set_password(serializer.validated_data["new_password"])
+            user.save(update_fields=["password"])
+            DeviceSession.objects.filter(user=user, revoked_at__isnull=True).update(revoked_at=timezone.now())
+            challenge.delete()
         return Response({"password_reset": True})
 
 
@@ -327,7 +270,7 @@ class ChangePasswordView(APIView):
             raise AccountAPIError("wrong_password", "The current password is incorrect.", 400)
         request.user.set_password(serializer.validated_data["new_password"])
         request.user.save(update_fields=["password"])
-        auth_service.logout_all_sessions(request.user)
+        DeviceSession.objects.filter(user=request.user, revoked_at__isnull=True).update(revoked_at=timezone.now())
         return Response({"password_changed": True, "sessions_revoked": True})
 
 
@@ -336,7 +279,9 @@ class ChangeEmailStartSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True)
 
     def validate_new_email(self, value):
-        return auth_service.normalize_email(value)
+        if User.objects.filter(email__iexact=value).exclude(pk=self.context["request"].user.pk).exists():
+            raise serializers.ValidationError("An account with this email already exists.")
+        return value.strip().lower()
 
 
 class ChangeEmailStartView(APIView):
@@ -345,10 +290,11 @@ class ChangeEmailStartView(APIView):
         serializer.is_valid(raise_exception=True)
         if not request.user.check_password(serializer.validated_data["password"]):
             raise AccountAPIError("wrong_password", "The password is incorrect.", 400)
-        challenge = auth_service.begin_email_change(
+        challenge = issue_challenge(
             request.user,
-            serializer.validated_data["new_email"],
-            request,
+            AccountChallenge.Purpose.EMAIL_CHANGE,
+            recipient=serializer.validated_data["new_email"],
+            pending_email=serializer.validated_data["new_email"],
         )
         return Response(
             {"challenge_id": challenge.pk, "email": challenge.pending_email, "expires_in_seconds": 600},
@@ -360,11 +306,16 @@ class ChangeEmailConfirmView(APIView):
     def post(self, request):
         serializer = ChallengeCodeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        auth_service.confirm_email_change(
-            request.user,
-            serializer.validated_data["challenge_id"],
-            serializer.validated_data["code"],
+        challenge = _get_challenge(
+            serializer.validated_data["challenge_id"], AccountChallenge.Purpose.EMAIL_CHANGE,
+            user=request.user,
         )
+        verify_challenge(challenge, serializer.validated_data["code"])
+        if User.objects.filter(email__iexact=challenge.pending_email).exclude(pk=request.user.pk).exists():
+            raise AccountAPIError("email_in_use", "That email address is already in use.", 400)
+        request.user.email = challenge.pending_email
+        request.user.save(update_fields=["email"])
+        challenge.delete()
         return Response({"email": request.user.email, "email_verified": True})
 
 
@@ -435,50 +386,6 @@ class LoginVerificationView(APIView):
     def post(self, request):
         serializer = ChallengeCodeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        email_code = EmailCode.objects.filter(
-            pk=serializer.validated_data["challenge_id"],
-            purpose__in=[EmailCode.Purpose.SIGNUP, EmailCode.Purpose.LOGIN],
-        ).first()
-        if email_code:
-            if email_code.purpose == EmailCode.Purpose.SIGNUP:
-                tokens = auth_service.confirm_signup(
-                    email_code.pk,
-                    serializer.validated_data["code"],
-                    request,
-                    device_id=(
-                        serializer.validated_data.get("device_id", "")
-                        or email_code.device_id
-                    ),
-                    device_name=(
-                        serializer.validated_data.get("device_name", "")
-                        or email_code.device_name
-                    ),
-                )
-            else:
-                auth_service.verify_email_code(
-                    email_code.pk,
-                    EmailCode.Purpose.LOGIN,
-                    serializer.validated_data["code"],
-                    user=email_code.user,
-                )
-                tokens = auth_service.create_session_tokens(
-                    email_code.user,
-                    request,
-                    device_id=(
-                        serializer.validated_data.get("device_id", "")
-                        or email_code.device_id
-                    ),
-                    device_name=(
-                        serializer.validated_data.get("device_name", "")
-                        or email_code.device_name
-                    ),
-                )
-            return _auth_token_response(
-                tokens,
-                request,
-                client_type=serializer.validated_data["client_type"],
-            )
-
         challenge = AccountChallenge.objects.filter(pk=serializer.validated_data["challenge_id"]).first()
         if challenge is None or challenge.purpose not in (
             AccountChallenge.Purpose.LOGIN_2FA,
@@ -496,12 +403,7 @@ class LoginVerificationView(APIView):
         profile.last_activity_at = session.last_activity_at
         profile.save(update_fields=["last_activity_at"])
         challenge.delete()
-        tokens = issue_tokens(user, session)
-        return _auth_token_response(
-            tokens,
-            request,
-            client_type=serializer.validated_data["client_type"],
-        )
+        return Response(issue_tokens(user, session))
 
 
 class UserProfileView(generics.RetrieveUpdateAPIView):
@@ -547,54 +449,16 @@ class SessionRevokeView(APIView):
             raise AccountAPIError("session_not_found", "The session was not found.", 404)
         if device_session.revoked_at is None:
             device_session.revoked_at = timezone.now()
-            device_session.token_hash = None
-            device_session.save(update_fields=["revoked_at", "token_hash"])
+            device_session.save(update_fields=["revoked_at"])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class RevokeAllSessionsView(APIView):
     def post(self, request):
-        count = auth_service.logout_all_sessions(request.user)
-        response = Response({"revoked_sessions": count})
-        response.delete_cookie("refresh_token", path="/api/auth/")
-        return response
-
-
-class LogoutView(APIView):
-    def post(self, request):
-        auth_service.logout_session(request.device_session)
-        response = Response({"logged_out": True})
-        response.delete_cookie("refresh_token", path="/api/auth/")
-        return response
-
-
-class AccountRestoreSerializer(serializers.Serializer):
-    email = serializers.EmailField()
-    password = serializers.CharField(write_only=True)
-    device_id = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    device_name = serializers.CharField(required=False, allow_blank=True, max_length=100)
-    client_type = serializers.ChoiceField(choices=["web", "mobile"], default="mobile")
-
-
-class AccountRestoreView(APIView):
-    authentication_classes = []
-    permission_classes = [permissions.AllowAny]
-
-    def post(self, request):
-        serializer = AccountRestoreSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        tokens = auth_service.restore_account(
-            serializer.validated_data["email"],
-            serializer.validated_data["password"],
-            request,
-            device_id=serializer.validated_data.get("device_id", ""),
-            device_name=serializer.validated_data.get("device_name", ""),
+        count = DeviceSession.objects.filter(user=request.user, revoked_at__isnull=True).update(
+            revoked_at=timezone.now()
         )
-        return _auth_token_response(
-            tokens,
-            request,
-            client_type=serializer.validated_data["client_type"],
-        )
+        return Response({"revoked_sessions": count})
 
 
 class AccountDeleteView(APIView):
@@ -603,13 +467,18 @@ class AccountDeleteView(APIView):
         if not isinstance(password, str) or not request.user.check_password(password):
             raise AccountAPIError("wrong_password", "The password is incorrect.", 400)
         user = request.user
-        profile = ensure_profile(user)
-        now = timezone.now()
-        profile.deleted_at = now
-        profile.save(update_fields=["deleted_at"])
-        user.is_active = False
-        user.save(update_fields=["is_active"])
-        auth_service.logout_all_sessions(user)
+        stored_files = []
+        profile = getattr(user, "account_profile", None)
+        if profile and profile.profile_photo:
+            stored_files.append(profile.profile_photo.name)
+        stored_files.extend(
+            user.life_items.exclude(original_file="").values_list("original_file", flat=True)
+        )
+        OutstandingToken.objects.filter(user=user).delete()
+        user.delete()
+        for name in stored_files:
+            if name:
+                default_storage.delete(name)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -736,22 +605,35 @@ class TokenRefreshView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        http_request = request._request
-        raw_refresh = request.data.get("refresh") or request.COOKIES.get("refresh_token")
+        raw_refresh = request.data.get("refresh")
         if not isinstance(raw_refresh, str):
             raise AccountAPIError("invalid_token", "A refresh token is required.", 401)
-        from_cookie = bool(request.COOKIES.get("refresh_token"))
-        if from_cookie:
-            _enforce_cookie_csrf(http_request)
-        if raw_refresh.count(".") == 2:
-            result = auth_service.refresh_legacy_jwt(raw_refresh)
-        else:
-            result = auth_service.refresh_session(raw_refresh)
-        client_type = "web" if from_cookie or request.data.get("client_type") == "web" else "mobile"
-        response = _auth_token_response(result, request, client_type=client_type)
-        if client_type == "web":
-            response["Cache-Control"] = "no-store"
-        return response
+        try:
+            token = RefreshToken(raw_refresh)
+        except TokenError:
+            raise AccountAPIError("invalid_token", "The refresh token is invalid or expired.", 401)
+        session_id = token.get("session_id")
+        device_session = DeviceSession.objects.filter(pk=session_id, user_id=token.get("user_id")).first()
+        now = timezone.now()
+        if (
+            device_session is None
+            or device_session.revoked_at is not None
+            or device_session.expires_at <= now
+        ):
+            raise AccountAPIError(
+                "session_expired",
+                "This session has expired or was revoked. Please sign in again.",
+                401,
+            )
+        serializer = TokenRefreshSerializer(data={"refresh": raw_refresh})
+        serializer.is_valid(raise_exception=True)
+        device_session.last_activity_at = now
+        device_session.expires_at = now + SESSION_INACTIVITY
+        device_session.save(update_fields=["last_activity_at", "expires_at"])
+        profile = ensure_profile(device_session.user)
+        profile.last_activity_at = now
+        profile.save(update_fields=["last_activity_at"])
+        return Response(serializer.validated_data)
 
 
 def _get_challenge(challenge_id, purpose, user=None):

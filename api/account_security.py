@@ -70,11 +70,7 @@ def issue_challenge(user, purpose, *, recipient=None, pending_email="", device_i
     try:
         _deliver_code(purpose, code, recipient or user.email)
     except Exception as exc:
-        logger.error(
-            "Verification email delivery failed for challenge purpose %s (error type %s).",
-            purpose,
-            type(exc).__name__,
-        )
+        logger.exception("Verification email delivery failed for challenge purpose %s.", purpose)
         raise AccountAPIError(
             "email_delivery_failed",
             "The verification email could not be sent. Please try again later.",

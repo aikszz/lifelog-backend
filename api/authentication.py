@@ -36,7 +36,6 @@ class DeviceSessionJWTAuthentication(JWTAuthentication):
         device_session.save(update_fields=["last_activity_at", "expires_at"])
         profile = ensure_profile(user)
         profile.last_activity_at = now
-        profile.last_active_at = now
-        profile.save(update_fields=["last_activity_at", "last_active_at"])
+        profile.save(update_fields=["last_activity_at"])
         request.device_session = device_session
         return user, token
