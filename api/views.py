@@ -1,14 +1,37 @@
-from rest_framework import viewsets, status
+from django.contrib.auth import get_user_model
+from rest_framework import viewsets, generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
 from .serializers import (
-    LifeItemSerializer, ReminderSerializer,
+    RegisterSerializer, UserProfileSerializer, LifeItemSerializer, ReminderSerializer,
     TaskSerializer, SubscriptionSerializer, CalendarEventSerializer,
     CaptureAnalyzeSerializer, VoiceParseSerializer,
 )
 from .services import analyze_document_image, parse_voice_command, ExtractionError
+
+
+User = get_user_model()
+
+
+class RegisterView(generics.CreateAPIView):
+    """POST /api/auth/register/ — public, creates a new user.
+    Login itself is handled by SimpleJWT's built-in token endpoints
+    (see urls.py: /api/auth/login/ and /api/auth/refresh/)."""
+    queryset = User.objects.all()
+    serializer_class = RegisterSerializer
+    permission_classes = [permissions.AllowAny]
+
+
+class UserProfileView(generics.RetrieveUpdateAPIView):
+    """GET/PATCH /api/auth/me/ — the logged-in user's own profile.
+    Used by the app's Settings screen."""
+    serializer_class = UserProfileSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_object(self):
+        return self.request.user
 
 
 class UserScopedModelViewSet(viewsets.ModelViewSet):
