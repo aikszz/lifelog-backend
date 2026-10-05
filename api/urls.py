@@ -3,8 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .account_views import (
     AccountDeleteView, ChangeEmailConfirmView, ChangeEmailStartView,
-    AccountRestoreView, ChangePasswordView, DashboardView, EmailVerificationResendView,
-    LoginVerificationView, LoginView, LogoutView,
+    ChangePasswordView, DashboardView, EmailVerificationResendView, LoginVerificationView, LoginView,
     PasswordResetConfirmView, PasswordResetRequestView, ProfilePhotoDeleteView,
     RegisterView, ResendChallengeView, RevokeAllSessionsView, SessionListView,
     SessionRevokeView, TokenRefreshView, TwoFactorConfirmView,
@@ -37,8 +36,6 @@ urlpatterns = [
     path("auth/email/change/", ChangeEmailStartView.as_view(), name="email-change"),
     path("auth/email/change/confirm/", ChangeEmailConfirmView.as_view(), name="email-change-confirm"),
     path("auth/login/verify/", LoginVerificationView.as_view(), name="login-verify"),
-    path("auth/logout/", LogoutView.as_view(), name="logout"),
-    path("auth/logout-all/", RevokeAllSessionsView.as_view(), name="logout-all"),
     path("auth/2fa/setup/", TwoFactorSetupView.as_view(), name="two-factor-setup"),
     path("auth/2fa/confirm/", TwoFactorConfirmView.as_view(), name="two-factor-confirm"),
     path("auth/2fa/disable/", TwoFactorDisableStartView.as_view(), name="two-factor-disable"),
@@ -50,7 +47,6 @@ urlpatterns = [
     path("auth/sessions/revoke-all/", RevokeAllSessionsView.as_view(), name="session-revoke-all"),
     path("auth/sessions/<uuid:session_id>/", SessionRevokeView.as_view(), name="session-revoke"),
     path("auth/account/", AccountDeleteView.as_view(), name="account-delete"),
-    path("auth/account/restore/", AccountRestoreView.as_view(), name="account-restore"),
     path("auth/export/", UserExportView.as_view(), name="user-export"),
     path("ops/accounts/", TemporaryAccountListView.as_view(), name="temporary-account-list"),
     path("dashboard/", DashboardView.as_view(), name="dashboard"),

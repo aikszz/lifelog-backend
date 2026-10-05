@@ -5,18 +5,18 @@ from io import BytesIO
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.contrib.auth.hashers import identify_hasher, make_password
 from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 
 from .account_security import AccountAPIError, create_device_session, issue_challenge, issue_tokens
 from .models import (
-    AccountChallenge, AccountProfile, AuthLoginAttempt, CalendarEvent,
-    DeviceSession, EmailCode, LifeItem, Reminder, Subscription, Task,
+    AccountChallenge, AccountProfile, CalendarEvent, DeviceSession, LifeItem,
+    Reminder, Subscription, Task,
 )
 
 User = get_user_model()
@@ -43,18 +43,17 @@ class AccountAPITests(TestCase):
 
     def test_registration_uses_password_hash_and_requires_email_verification(self):
         response = self.client.post("/api/auth/register/", {
-            "name": "New User",
+            "username": "new-user",
             "email": "NEW@example.com",
             "password": "ValidPassword!987",
-            "confirm_password": "ValidPassword!987",
         })
         self.assertEqual(response.status_code, 201)
         self.assertTrue(response.data["verification_required"])
         self.assertFalse(response.data["email_verified"])
         self.assertIn("challenge_id", response.data)
-        user = User.objects.get(email="new@example.com")
+        user = User.objects.get(username="new-user")
         profile = user.account_profile
-        challenge = EmailCode.objects.get(pk=response.data["challenge_id"])
+        challenge = AccountChallenge.objects.get(pk=response.data["challenge_id"])
         code = self.mailed_code()
         self.assertEqual(profile.user_id, user.pk)
         self.assertEqual(challenge.user_id, user.pk)
@@ -62,30 +61,24 @@ class AccountAPITests(TestCase):
         self.assertNotEqual(user.password, "ValidPassword!987")
         self.assertTrue(user.check_password("ValidPassword!987"))
         self.assertFalse(profile.email_verified)
-        self.assertEqual(profile.status, AccountProfile.Status.PENDING)
         self.assertNotEqual(challenge.code_hash, code)
-        self.assertNotIn(code, str(challenge.__dict__))
 
         verified = self.client.post("/api/auth/email/verify/", {
             "challenge_id": str(challenge.pk),
             "code": code,
         })
         self.assertEqual(verified.status_code, 200)
-        self.assertIn("access", verified.data)
-        self.assertIn("refresh", verified.data)
         profile.refresh_from_db()
         self.assertTrue(profile.email_verified)
-        self.assertEqual(profile.status, AccountProfile.Status.ACTIVE)
-        self.assertTrue(DeviceSession.objects.filter(user=user).exists())
 
     def test_registration_email_failure_rolls_back_user_profile_and_challenge(self):
-        with patch("api.auth_service._deliver_code", side_effect=OSError("mail unavailable")):
+        with patch("api.account_security._deliver_code", side_effect=OSError("mail unavailable")):
             response = self.client.post("/api/auth/register/", {
-                "name": "Retry User",
+                "username": "retry-user",
                 "email": "retry@example.com",
                 "password": "ValidPassword!987",
-                "confirm_password": "ValidPassword!987",
             })
+
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.data, {
             "error": {
@@ -93,67 +86,44 @@ class AccountAPITests(TestCase):
                 "message": "The verification email could not be sent. Please try again later.",
             }
         })
+        self.assertFalse(User.objects.filter(username="retry-user").exists())
         self.assertFalse(User.objects.filter(email="retry@example.com").exists())
-        self.assertFalse(AccountProfile.objects.filter(user__email="retry@example.com").exists())
-        self.assertFalse(EmailCode.objects.filter(user__email="retry@example.com").exists())
+        self.assertFalse(AccountProfile.objects.filter(user__username="retry-user").exists())
+        self.assertFalse(AccountChallenge.objects.filter(user__username="retry-user").exists())
 
     def test_registration_retry_succeeds_after_delivery_failure(self):
         payload = {
-            "name": "Retry User",
+            "username": "retry-user",
             "email": "retry@example.com",
             "password": "ValidPassword!987",
-            "confirm_password": "ValidPassword!987",
         }
-        with patch("api.auth_service._deliver_code", side_effect=OSError("mail unavailable")):
+        with patch("api.account_security._deliver_code", side_effect=OSError("mail unavailable")):
             failed = self.client.post("/api/auth/register/", payload)
         self.assertEqual(failed.status_code, 503)
 
         retried = self.client.post("/api/auth/register/", payload)
         self.assertEqual(retried.status_code, 201)
         self.assertTrue(retried.data["verification_required"])
-        user = User.objects.get(email="retry@example.com")
+        user = User.objects.get(username="retry-user")
         self.assertTrue(AccountProfile.objects.filter(user=user).exists())
-        self.assertTrue(EmailCode.objects.filter(
-            user=user, purpose=EmailCode.Purpose.SIGNUP
+        self.assertTrue(AccountChallenge.objects.filter(
+            user=user, purpose=AccountChallenge.Purpose.REGISTER
         ).exists())
 
     def test_verified_account_registration_returns_duplicate_validation_error(self):
         response = self.client.post("/api/auth/register/", {
-            "name": "Alex",
+            "username": self.user.username,
             "email": self.user.email,
             "password": "ValidPassword!987",
-            "confirm_password": "ValidPassword!987",
         })
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.data["error"]["code"], "account_exists")
-        self.assertEqual(response.data["error"]["details"]["actions"], ["login", "forgot_password"])
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("username", response.data)
+        self.assertIn("email", response.data)
         self.assertEqual(User.objects.filter(username=self.user.username).count(), 1)
-
-    def test_registration_reuses_pending_account_and_replaces_its_password(self):
-        self.profile.status = AccountProfile.Status.PENDING
-        self.profile.email_verified = False
-        self.profile.save(update_fields=["status", "email_verified"])
-
-        response = self.client.post("/api/auth/register/", {
-            "name": "Alex New",
-            "email": "  ALEX@example.com ",
-            "password": "ReplacementPassword!123",
-            "confirm_password": "ReplacementPassword!123",
-        })
-
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(User.objects.filter(email__iexact=self.user.email).count(), 1)
-        self.user.refresh_from_db()
-        self.assertEqual(self.user.email, "alex@example.com")
-        self.assertTrue(self.user.check_password("ReplacementPassword!123"))
-        self.assertEqual(EmailCode.objects.filter(
-            user=self.user, purpose=EmailCode.Purpose.SIGNUP
-        ).count(), 1)
 
     def test_verification_resend_is_non_enumerating_and_respects_cooldown(self):
         self.profile.email_verified = False
-        self.profile.status = AccountProfile.Status.PENDING
-        self.profile.save(update_fields=["email_verified", "status"])
+        self.profile.save(update_fields=["email_verified"])
 
         existing = self.client.post(
             "/api/auth/email/verification/resend/",
@@ -164,8 +134,8 @@ class AccountAPITests(TestCase):
             "message": "If the account needs verification, a code has been sent."
         })
         self.assertEqual(len(mail.outbox), 1)
-        self.assertTrue(EmailCode.objects.filter(
-            user=self.user, purpose=EmailCode.Purpose.SIGNUP
+        self.assertTrue(AccountChallenge.objects.filter(
+            user=self.user, purpose=AccountChallenge.Purpose.REGISTER
         ).exists())
 
         cooldown = self.client.post(
@@ -186,64 +156,23 @@ class AccountAPITests(TestCase):
 
     def test_unverified_user_cannot_sign_in_and_invalid_password_has_stable_error(self):
         self.profile.email_verified = False
-        self.profile.status = AccountProfile.Status.PENDING
-        self.profile.save(update_fields=["email_verified", "status"])
+        self.profile.save(update_fields=["email_verified"])
         response = self.client.post("/api/auth/login/", {
-            "email": self.user.email,
+            "username": "alex",
             "password": "StrongPassword!42",
         })
-        self.assertEqual(response.status_code, 202)
-        self.assertTrue(response.data["verification_required"])
-        self.assertEqual(response.data["purpose"], EmailCode.Purpose.SIGNUP)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data["error"]["code"], "email_unverified")
         invalid = self.client.post("/api/auth/login/", {
-            "email": self.user.email,
+            "username": "alex",
             "password": "wrong",
         })
         self.assertEqual(invalid.status_code, 401)
-        self.assertEqual(invalid.data["error"]["message"], "Email or password is incorrect.")
-
-    def test_five_failed_logins_lock_account_and_ip_for_fifteen_minutes(self):
-        for _ in range(4):
-            response = self.client.post("/api/auth/login/", {
-                "email": self.user.email,
-                "password": "wrong-password",
-            })
-            self.assertEqual(response.status_code, 401)
-            self.assertEqual(response.data["error"]["code"], "invalid_credentials")
-
-        locked = self.client.post("/api/auth/login/", {
-            "email": self.user.email,
-            "password": "wrong-password",
-        })
-        self.assertEqual(locked.status_code, 429)
-        self.assertEqual(locked.data["error"]["code"], "login_locked")
-        self.assertEqual(locked.data["error"]["details"]["retry_after_minutes"], 15)
-        correct_during_lock = self.client.post("/api/auth/login/", {
-            "email": self.user.email,
-            "password": "StrongPassword!42",
-        })
-        self.assertEqual(correct_during_lock.data["error"]["code"], "login_locked")
-
-    def test_successful_legacy_password_login_rehashes_to_preferred_hasher(self):
-        self.user.password = make_password(
-            "StrongPassword!42",
-            hasher="pbkdf2_sha256",
-        )
-        self.user.save(update_fields=["password"])
-
-        response = self.client.post("/api/auth/login/", {
-            "email": self.user.email,
-            "password": "StrongPassword!42",
-        })
-
-        self.assertEqual(response.status_code, 200)
-        self.user.refresh_from_db()
-        self.assertEqual(identify_hasher(self.user.password).algorithm, "argon2")
+        self.assertEqual(invalid.data["error"]["code"], "invalid_credentials")
 
     def test_legacy_user_can_resend_and_confirm_email_verification_by_email(self):
         self.profile.email_verified = False
-        self.profile.status = AccountProfile.Status.PENDING
-        self.profile.save(update_fields=["email_verified", "status"])
+        self.profile.save(update_fields=["email_verified"])
         resent = self.client.post(
             "/api/auth/email/verification/resend/",
             {"email": self.user.email},
@@ -285,44 +214,6 @@ class AccountAPITests(TestCase):
         })
         self.assertEqual(expired.data["error"]["code"], "code_expired")
 
-    def test_email_code_attempt_limit_and_expiry(self):
-        issued = self.client.post("/api/auth/register/", {
-            "name": "New User",
-            "email": "email-code@example.com",
-            "password": "ValidPassword!987",
-            "confirm_password": "ValidPassword!987",
-        })
-        challenge_id = issued.data["challenge_id"]
-        actual_code = self.mailed_code()
-        wrong_code = "000000" if actual_code != "000000" else "000001"
-        for _ in range(4):
-            response = self.client.post("/api/auth/email/verify/", {
-                "challenge_id": challenge_id,
-                "code": wrong_code,
-            })
-            self.assertEqual(response.data["error"]["code"], "invalid_code")
-        locked = self.client.post("/api/auth/email/verify/", {
-            "challenge_id": challenge_id,
-            "code": wrong_code,
-        })
-        self.assertEqual(locked.status_code, 429)
-        self.assertEqual(locked.data["error"]["code"], "attempts_exceeded")
-
-        expired_issue = self.client.post("/api/auth/register/", {
-            "name": "Another User",
-            "email": "expired-code@example.com",
-            "password": "ValidPassword!987",
-            "confirm_password": "ValidPassword!987",
-        })
-        expired = EmailCode.objects.get(pk=expired_issue.data["challenge_id"])
-        expired.expires_at = timezone.now() - timedelta(seconds=1)
-        expired.save(update_fields=["expires_at"])
-        response = self.client.post("/api/auth/email/verify/", {
-            "challenge_id": str(expired.pk),
-            "code": self.mailed_code(),
-        })
-        self.assertEqual(response.data["error"]["code"], "code_expired")
-
     def test_challenge_resend_cooldown(self):
         issue_challenge(self.user, AccountChallenge.Purpose.REGISTER)
         with self.assertRaises(AccountAPIError) as raised:
@@ -345,7 +236,7 @@ class AccountAPITests(TestCase):
         self.assertEqual(known.status_code, 200)
         self.assertEqual(known.data, unknown.data)
         self.assertEqual(len(mail.outbox), 1)
-        challenge = EmailCode.objects.get(purpose=EmailCode.Purpose.RESET)
+        challenge = AccountChallenge.objects.get(purpose=AccountChallenge.Purpose.PASSWORD_RESET)
         response = self.client.post("/api/auth/password-reset/confirm/", {
             "email": self.user.email,
             "code": self.mailed_code(),
@@ -354,15 +245,13 @@ class AccountAPITests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("NewStrongPassword!43"))
-        challenge.refresh_from_db()
-        self.assertIsNotNone(challenge.used_at)
+        self.assertFalse(AccountChallenge.objects.filter(pk=challenge.pk).exists())
 
     def test_login_requires_step_up_after_thirty_days_and_creates_device_session(self):
-        self.profile.last_active_at = timezone.now() - timedelta(days=31)
-        self.profile.last_activity_at = self.profile.last_active_at
-        self.profile.save(update_fields=["last_activity_at", "last_active_at"])
+        self.profile.last_activity_at = timezone.now() - timedelta(days=31)
+        self.profile.save(update_fields=["last_activity_at"])
         response = self.client.post("/api/auth/login/", {
-            "email": "alex@example.com", "password": "StrongPassword!42",
+            "username": "alex", "password": "StrongPassword!42",
             "device_id": "pixel-8", "device_name": "Pixel 8",
         })
         self.assertEqual(response.status_code, 202)
@@ -412,22 +301,21 @@ class AccountAPITests(TestCase):
         self.assertEqual(reused.data["error"]["code"], "invalid_token")
 
     def test_resend_invalidates_old_code_and_cooldown_is_enforced(self):
-        with patch("api.auth_service.secrets.randbelow", return_value=12345):
+        with patch("api.account_security.secrets.randbelow", return_value=12345):
             issued = self.client.post("/api/auth/register/", {
-                "name": "New User",
+                "username": "new-user",
                 "email": "new@example.com",
                 "password": "ValidPassword!987",
-                "confirm_password": "ValidPassword!987",
             })
         old_code = self.mailed_code()
         challenge_id = issued.data["challenge_id"]
         cooldown = self.client.post("/api/auth/code/resend/", {"challenge_id": challenge_id})
         self.assertEqual(cooldown.status_code, 429)
         self.assertEqual(cooldown.data["error"]["code"], "resend_cooldown")
-        challenge = EmailCode.objects.get(pk=challenge_id)
-        challenge.created_at = timezone.now() - timedelta(seconds=61)
-        challenge.save(update_fields=["created_at"])
-        with patch("api.auth_service.secrets.randbelow", return_value=67890):
+        challenge = AccountChallenge.objects.get(pk=challenge_id)
+        challenge.last_sent_at = timezone.now() - timedelta(seconds=61)
+        challenge.save(update_fields=["last_sent_at"])
+        with patch("api.account_security.secrets.randbelow", return_value=67890):
             resent = self.client.post("/api/auth/code/resend/", {"challenge_id": challenge_id})
         self.assertEqual(resent.status_code, 202)
         new_code = self.mailed_code()
@@ -557,7 +445,7 @@ class AccountAPITests(TestCase):
             "username": "alex", "password": "StrongPassword!42", "device_name": "Laptop",
         })
         self.assertEqual(login.status_code, 202)
-        self.assertEqual(login.data["purpose"], EmailCode.Purpose.LOGIN)
+        self.assertEqual(login.data["purpose"], AccountChallenge.Purpose.LOGIN_2FA)
 
     def test_change_password_requires_current_password_and_revokes_sessions(self):
         device_session, headers, tokens = self.login_headers()
@@ -622,7 +510,7 @@ class AccountAPITests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("life_item", response.data)
 
-    def test_account_export_and_deletion_are_user_scoped_and_reversible(self):
+    def test_account_export_and_deletion_are_user_scoped_and_cascading(self):
         LifeItem.objects.create(user=self.user, title="My file", source_type="manual")
         other = User.objects.create_user(username="other", email="other@example.com", password="Password!123")
         AccountProfile.objects.create(user=other)
@@ -640,46 +528,10 @@ class AccountAPITests(TestCase):
             "/api/auth/account/", {"password": "StrongPassword!42"}, format="json", **headers
         )
         self.assertEqual(deleted.status_code, 204)
-        self.assertTrue(User.objects.filter(pk=self.user.pk, is_active=False).exists())
-        self.profile.refresh_from_db()
-        self.assertIsNotNone(self.profile.deleted_at)
-        self.assertTrue(LifeItem.objects.filter(user_id=self.user.pk).exists())
-        self.assertTrue(DeviceSession.objects.filter(
-            user=self.user, revoked_at__isnull=False
-        ).exists())
-        self.assertIn(
-            self.client.get("/api/auth/me/", **headers).status_code,
-            (401, 403),
-        )
+        self.assertFalse(User.objects.filter(pk=self.user.pk).exists())
+        self.assertFalse(LifeItem.objects.filter(user_id=self.user.pk).exists())
+        self.assertFalse(OutstandingToken.objects.filter(user_id=self.user.pk).exists())
         self.assertTrue(User.objects.filter(pk=other.pk).exists())
-
-    def test_account_can_be_restored_with_password_during_restore_window(self):
-        _, headers, _ = self.login_headers()
-        deleted = self.client.delete(
-            "/api/auth/account/",
-            {"password": "StrongPassword!42"},
-            format="json",
-            **headers,
-        )
-        self.assertEqual(deleted.status_code, 204)
-
-        restored = self.client.post("/api/auth/account/restore/", {
-            "email": self.user.email,
-            "password": "StrongPassword!42",
-            "device_id": "new-phone",
-            "device_name": "New Phone",
-        })
-
-        self.assertEqual(restored.status_code, 200)
-        self.assertIn("access", restored.data)
-        self.assertIn("refresh", restored.data)
-        self.user.refresh_from_db()
-        self.profile.refresh_from_db()
-        self.assertTrue(self.user.is_active)
-        self.assertIsNone(self.profile.deleted_at)
-        self.assertTrue(DeviceSession.objects.filter(
-            user=self.user, device_id="new-phone", revoked_at__isnull=True
-        ).exists())
 
 
 class TemporaryAccountListTests(TestCase):

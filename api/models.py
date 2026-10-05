@@ -168,10 +168,6 @@ class CalendarEvent(models.Model):
 
 
 class AccountProfile(models.Model):
-    class Status(models.TextChoices):
-        PENDING = "pending", "Pending"
-        ACTIVE = "active", "Active"
-
     class DateFormat(models.TextChoices):
         ISO = "yyyy-mm-dd", "YYYY-MM-DD"
         US = "mm/dd/yyyy", "MM/DD/YYYY"
@@ -198,13 +194,9 @@ class AccountProfile(models.Model):
         SYSTEM = "system", "System"
 
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="account_profile")
-    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE)
     email_verified = models.BooleanField(default=False)
-    email_verified_at = models.DateTimeField(null=True, blank=True)
-    last_active_at = models.DateTimeField(null=True, blank=True)
     last_activity_at = models.DateTimeField(null=True, blank=True)
     two_factor_enabled = models.BooleanField(default=False)
-    deleted_at = models.DateTimeField(null=True, blank=True)
 
     bio = models.TextField(blank=True, max_length=500)
     profile_photo = models.ImageField(upload_to="profile_photos/%Y/%m/", blank=True, null=True)
@@ -236,8 +228,6 @@ class DeviceSession(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="device_sessions")
     device_id = models.CharField(max_length=255, blank=True)
     device_name = models.CharField(max_length=100, blank=True)
-    device_info = models.JSONField(default=dict, blank=True)
-    token_hash = models.CharField(max_length=64, null=True, blank=True, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_activity_at = models.DateTimeField()
     expires_at = models.DateTimeField()
@@ -269,42 +259,3 @@ class AccountChallenge(models.Model):
     pending_email = models.EmailField(blank=True)
     device_id = models.CharField(max_length=255, blank=True)
     device_name = models.CharField(max_length=100, blank=True)
-
-
-class EmailCode(models.Model):
-    class Purpose(models.TextChoices):
-        SIGNUP = "signup", "Signup"
-        LOGIN = "login", "Login"
-        RESET = "reset", "Password reset"
-        CHANGE_EMAIL = "change_email", "Change email"
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="email_codes")
-    purpose = models.CharField(max_length=16, choices=Purpose.choices)
-    code_hash = models.CharField(max_length=256)
-    recipient_hash = models.CharField(max_length=64, db_index=True)
-    request_ip_hash = models.CharField(max_length=64, db_index=True)
-    pending_email = models.EmailField(blank=True)
-    device_id = models.CharField(max_length=255, blank=True)
-    device_name = models.CharField(max_length=100, blank=True)
-    expires_at = models.DateTimeField()
-    attempts = models.PositiveSmallIntegerField(default=0)
-    used_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        indexes = [
-            models.Index(fields=["user", "purpose", "created_at"]),
-            models.Index(fields=["request_ip_hash", "created_at"]),
-        ]
-        ordering = ["-created_at"]
-
-
-class AuthLoginAttempt(models.Model):
-    email_hash = models.CharField(max_length=64, db_index=True)
-    ip_hash = models.CharField(max_length=64, db_index=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        indexes = [models.Index(fields=["created_at"])]
-        ordering = ["-created_at"]
