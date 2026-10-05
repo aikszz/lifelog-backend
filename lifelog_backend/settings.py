@@ -147,9 +147,6 @@ EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "False").lower() == "true"
 EMAIL_USE_SSL = os.getenv("EMAIL_USE_SSL", "False").lower() == "true"
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "LifeLog <noreply@localhost>")
 
-# Temporary, high-entropy secret for the one-time production account export.
-ACCOUNT_LIST_EXPORT_TOKEN = os.getenv("ACCOUNT_LIST_EXPORT_TOKEN", "")
-
 # --- Gemini API (server-side only — never exposed to the Flutter app) ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
