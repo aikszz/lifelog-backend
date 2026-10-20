@@ -25,7 +25,7 @@ urlpatterns = [
     path("auth/me/", UserProfileView.as_view(), name="user-profile"),
     path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),
     path("firebase-test/",firebase_connection_test,name="firebase_test"), 
-    path( "notifications/",NotificationListView,name="notification-list"),
+    path( "notifications/",NotificationListView.as_view(),name="notification-list"),
     path("notifications/<str:notification_id>/read/",NotificationMarkReadView.as_view(),name="notification-mark-read"),
     path( "notifications/<str:notification_id>/", NotificationDeleteView.as_view(), name="notification-delete"),
 
