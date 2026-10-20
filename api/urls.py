@@ -5,7 +5,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from .views import (
     RegisterView, UserProfileView, LifeItemViewSet, ReminderViewSet,
     TaskViewSet, SubscriptionViewSet, CalendarEventViewSet,
-    CaptureAnalyzeView, VoiceParseView,
+    CaptureAnalyzeView, VoiceParseView,firebase_connection_test,
 )
 
 router = DefaultRouter()
