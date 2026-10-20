@@ -23,7 +23,7 @@ urlpatterns = [
     path("auth/register/", RegisterView.as_view(), name="register"),
     path("auth/me/", UserProfileView.as_view(), name="user-profile"),
     path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),
-    path("firebase-test/",views.firebase_connection_test,name="firebase_test"),
+    path("firebase-test/",firebase_connection_test,name="firebase_test"),
     path("", include(router.urls)),
 
 ]
