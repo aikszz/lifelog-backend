@@ -1,32 +1,45 @@
+
+import logging
+
 from django.contrib.auth import get_user_model
+from django.http import JsonResponse
+from django.views.decorators.http import require_GET
+
 from rest_framework import viewsets, generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
 from .serializers import (
-    RegisterSerializer, UserProfileSerializer, LifeItemSerializer, ReminderSerializer,
-    TaskSerializer, SubscriptionSerializer, CalendarEventSerializer,
-    CaptureAnalyzeSerializer, VoiceParseSerializer,
+    RegisterSerializer,
+    UserProfileSerializer,
+    LifeItemSerializer,
+    ReminderSerializer,
+    TaskSerializer,
+    SubscriptionSerializer,
+    CalendarEventSerializer,
+    CaptureAnalyzeSerializer,
+    VoiceParseSerializer,
 )
 from .services import analyze_document_image, parse_voice_command, ExtractionError
 
+from .firebase_client import db
 
+
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
 class RegisterView(generics.CreateAPIView):
-    """POST /api/auth/register/ — public, creates a new user.
-    Login itself is handled by SimpleJWT's built-in token endpoints
-    (see urls.py: /api/auth/login/ and /api/auth/refresh/)."""
+    """POST /api/auth/register/ — public, creates a new user."""
     queryset = User.objects.all()
     serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
 
 
 class UserProfileView(generics.RetrieveUpdateAPIView):
-    """GET/PATCH /api/auth/me/ — the logged-in user's own profile.
-    Used by the app's Settings screen."""
+    """GET/PATCH /api/auth/me/ — the logged-in user's own profile."""
+
     serializer_class = UserProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
 
@@ -35,8 +48,7 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
 
 
 class UserScopedModelViewSet(viewsets.ModelViewSet):
-    """Base viewset: every model here belongs to a user, and a user
-    should only ever see/edit their own rows."""
+    """Users should only see and edit their own records."""
 
     def get_queryset(self):
         return self.queryset.filter(user=self.request.user)
@@ -69,16 +81,7 @@ class CalendarEventViewSet(UserScopedModelViewSet):
 
 
 class CaptureAnalyzeView(APIView):
-    """POST /api/capture/analyze/
-    Body: { "image_base64": "...", "media_type": "image/jpeg" }
-
-    Sends the image to Claude and returns structured extraction. This
-    is the "AI Processing" step (spec section 3, Step 2) — it does NOT
-    create a LifeItem. The Flutter app shows the result in the
-    "AI Found" confirmation screen first; only on Confirm does the app
-    call POST /api/life-items/ to actually save it. This keeps the
-    human-in-the-loop confirmation step real, not just cosmetic.
-    """
+    """Analyze an uploaded document image."""
 
     def post(self, request):
         serializer = CaptureAnalyzeSerializer(data=request.data)
@@ -90,25 +93,54 @@ class CaptureAnalyzeView(APIView):
                 media_type=serializer.validated_data["media_type"],
             )
         except ExtractionError as exc:
-            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
         return Response(result, status=status.HTTP_200_OK)
 
-class VoiceParseView(APIView):
-    """POST /api/voice/parse/
-    Body: { "text": "Remind me to renew my driver's license next month" }
 
-    Sends transcribed voice text to Gemini and returns a structured
-    task suggestion (title, category, suggested date). Spec section 8.
-    """
+class VoiceParseView(APIView):
+    """Parse a voice command into a structured task suggestion."""
 
     def post(self, request):
         serializer = VoiceParseSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         try:
-            result = parse_voice_command(text=serializer.validated_data["text"])
+            result = parse_voice_command(
+                text=serializer.validated_data["text"]
+            )
         except ExtractionError as exc:
-            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
         return Response(result, status=status.HTTP_200_OK)
+
+
+@require_GET
+def firebase_connection_test(request):
+    """Temporary endpoint to test Firestore connectivity."""
+
+    try:
+        # Read-only check; works even if Firestore is empty.
+        list(db.collections())
+
+        return JsonResponse({
+            "connected": True,
+            "message": "Django connected to Firebase successfully.",
+        })
+
+    except Exception:
+        logger.exception("Firebase connection test failed")
+
+        return JsonResponse(
+            {
+                "connected": False,
+                "message": "Firebase connection failed. Check server logs.",
+            },
+            status=500,
+        )
