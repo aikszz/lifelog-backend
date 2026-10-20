@@ -21,10 +21,16 @@ from .serializers import (
     CaptureAnalyzeSerializer,
     VoiceParseSerializer,
 )
+
 from .services import analyze_document_image, parse_voice_command, ExtractionError
 
 from .firebase_client import db
-
+from .notification_service import (
+    create_notification,
+    list_notifications,
+    mark_notification_read,
+    delete_notification,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -60,9 +66,31 @@ class LifeItemViewSet(UserScopedModelViewSet):
     filterset_fields = ["status", "category"]
 
 
+
 class ReminderViewSet(UserScopedModelViewSet):
     queryset = Reminder.objects.all()
     serializer_class = ReminderSerializer
+
+    def perform_create(self, serializer):
+        # Save the reminder to the existing Django database.
+        reminder = serializer.save()
+
+        # Add a separate notification to Firestore.
+        # If Firestore is unavailable, keep the saved reminder.
+        try:
+            create_notification(
+                user_id=self.request.user.pk,
+                title="Reminder created",
+                message="A new reminder was added to your LifeLog.",
+                notification_type="reminder",
+                related_object_type="reminder",
+                related_object_id=reminder.pk,
+            )
+        except Exception:
+            logger.exception(
+                "Reminder saved, but its notification could not be created."
+            )
+
 
 
 class TaskViewSet(UserScopedModelViewSet):
@@ -144,3 +172,90 @@ def firebase_connection_test(request):
             },
             status=500,
         )
+
+
+
+class NotificationListView(APIView):
+    """GET /api/notifications/ — list the logged-in user's notifications."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        try:
+            notifications = list_notifications(
+                user_id=request.user.pk,
+            )
+
+            return Response(
+                {
+                    "count": len(notifications),
+                    "results": notifications,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        except Exception:
+            logger.exception("Could not retrieve notifications")
+
+            return Response(
+                {"error": "Could not retrieve notifications."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+
+class NotificationMarkReadView(APIView):
+    """PATCH /api/notifications/<id>/read/ — mark one as read."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, notification_id):
+        try:
+            notification = mark_notification_read(
+                user_id=request.user.pk,
+                notification_id=notification_id,
+            )
+
+            if notification is None:
+                return Response(
+                    {"error": "Notification not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            return Response(notification, status=status.HTTP_200_OK)
+
+        except Exception:
+            logger.exception("Could not mark notification as read")
+
+            return Response(
+                {"error": "Could not update notification."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+
+class NotificationDeleteView(APIView):
+    """DELETE /api/notifications/<id>/ — delete one notification."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request, notification_id):
+        try:
+            deleted = delete_notification(
+                user_id=request.user.pk,
+                notification_id=notification_id,
+            )
+
+            if not deleted:
+                return Response(
+                    {"error": "Notification not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        except Exception:
+            logger.exception("Could not delete notification")
+
+            return Response(
+                {"error": "Could not delete notification."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
