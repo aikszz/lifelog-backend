@@ -6,7 +6,24 @@ CalendarEvent are all optionally linked back to the LifeItem they
 came from, so every reminder/task/event can trace to its source doc.
 """
 from django.conf import settings
+from django.contrib.auth.models import AbstractUser
 from django.db import models
+
+
+class User(AbstractUser):
+    """Local shadow of a Firebase user.
+
+    Firebase owns authentication (passwords, providers, tokens). This row
+    exists so every feature table in Neon can point at a user. It is created
+    automatically the first time a valid Firebase ID token is seen.
+    `firebase_uid` is nullable only so `createsuperuser` (Django admin
+    access) still works; every Firebase-created user has one.
+    """
+
+    firebase_uid = models.CharField(max_length=128, unique=True, null=True, blank=True)
+
+    def __str__(self):
+        return self.email or self.username
 
 
 class LifeItem(models.Model):
@@ -56,6 +73,10 @@ class LifeItem(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "status"]),
+            models.Index(fields=["user", "category"]),
+        ]
 
     def __str__(self):
         return self.title
@@ -92,6 +113,7 @@ class Reminder(models.Model):
 
     class Meta:
         ordering = ["reminder_date"]
+        indexes = [models.Index(fields=["status", "notification_time"])]
 
     def __str__(self):
         return self.title
@@ -160,6 +182,29 @@ class CalendarEvent(models.Model):
 
     class Meta:
         ordering = ["start_date"]
+
+    def __str__(self):
+        return self.title
+
+
+class Notification(models.Model):
+    """In-app notification. Lives in the same database as the thing that
+    triggered it, so it is created in the same transaction (no more
+    "item saved but notification lost")."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notifications")
+    title = models.CharField(max_length=150)
+    message = models.TextField(max_length=2000)
+    notification_type = models.CharField(max_length=50, default="general")
+    related_object_type = models.CharField(max_length=50, blank=True)
+    related_object_id = models.CharField(max_length=64, blank=True)
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["user", "-created_at"])]
 
     def __str__(self):
         return self.title

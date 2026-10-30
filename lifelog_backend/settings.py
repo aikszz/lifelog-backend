@@ -5,10 +5,11 @@ Reads configuration from environment variables (.env locally, real
 env vars on Render/Railway) so nothing sensitive is hardcoded.
 """
 import os
+import sys
 from pathlib import Path
-from datetime import timedelta
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -17,9 +18,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = os.getenv("SECRET_KEY", "insecure-dev-key-change-me")
 DEBUG = os.getenv("DEBUG", "True") == "True"
+if not DEBUG and SECRET_KEY == "insecure-dev-key-change-me":
+    raise ImproperlyConfigured("Set a real SECRET_KEY when DEBUG is False.")
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
-ALLOWED_HOSTS.append("*") 
 # Render/Railway provide their host via this env var — trust it automatically.
 RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME")
 if RENDER_EXTERNAL_HOSTNAME:
@@ -33,7 +35,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
-    "rest_framework_simplejwt",
+    "django_filters",
     "corsheaders",
     "api",
 ]
@@ -51,6 +53,9 @@ MIDDLEWARE = [
 ]
 
 ROOT_URLCONF = "lifelog_backend.urls"
+
+# Firebase owns login; this local model just mirrors the Firebase uid.
+AUTH_USER_MODEL = "api.User"
 
 TEMPLATES = [
     {
@@ -70,12 +75,31 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "lifelog_backend.wsgi.application"
 
-# --- Database ---
-# Falls back to local SQLite if DATABASE_URL isn't set, so the project
-# runs immediately with zero setup; switch to Postgres via .env when ready.
+# --- Database (Neon Postgres) ---
+# DATABASE_URL  : Neon POOLED connection string (host has "-pooler") — used
+#                 by the running app.
+# DATABASE_URL_UNPOOLED : Neon DIRECT string — used automatically for
+#                 migrate/makemigrations when set (migrations don't like
+#                 transaction-mode poolers).
+# Neither set -> local SQLite so you can start with zero setup.
 DATABASE_URL = os.getenv("DATABASE_URL")
+_is_migration = len(sys.argv) > 1 and sys.argv[1] in {"migrate", "makemigrations", "sqlmigrate"}
+if _is_migration and os.getenv("DATABASE_URL_UNPOOLED"):
+    DATABASE_URL = os.getenv("DATABASE_URL_UNPOOLED")
+
 if DATABASE_URL:
-    DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=600)}
+    DATABASES = {
+        "default": dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=0,          # let Neon's pooler manage connections
+            ssl_require=True,
+        )
+    }
+    if "-pooler" in DATABASE_URL:
+        # Required when going through PgBouncer in transaction mode.
+        DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
+elif not DEBUG:
+    raise ImproperlyConfigured("DATABASE_URL (Neon) must be set when DEBUG is False.")
 else:
     DATABASES = {
         "default": {
@@ -98,7 +122,19 @@ USE_TZ = True
 
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
-STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
+
+# Behind Render's HTTPS proxy.
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    CSRF_TRUSTED_ORIGINS = [
+        o.strip() for o in os.getenv("CSRF_TRUSTED_ORIGINS", "https://*.onrender.com").split(",") if o.strip()
+    ]
 
 # Local/dev media storage for uploaded document images. On Render's free
 # tier this is ephemeral (wiped on redeploy) — swap for S3/Cloudinary
@@ -106,26 +142,36 @@ STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+# Base64 photos from a phone easily exceed Django's 2.5MB default.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 15 * 1024 * 1024
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # --- CORS ---
 CORS_ALLOWED_ORIGINS = [o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 
-# --- DRF / JWT ---
+# --- DRF / Firebase auth ---
+FIREBASE_CHECK_REVOKED = os.getenv("FIREBASE_CHECK_REVOKED", "False") == "True"
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "api.authentication.FirebaseAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
     ),
+    "DEFAULT_FILTER_BACKENDS": (
+        "django_filters.rest_framework.DjangoFilterBackend",
+    ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
-}
-
-SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(days=1),
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=30),
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.UserRateThrottle",
+    ),
+    "DEFAULT_THROTTLE_RATES": {
+        "user": "1000/hour",
+        "ai": "30/hour",   # Gemini-backed endpoints (capture/voice) cost money
+    },
 }
 
 # --- Gemini API (server-side only — never exposed to the Flutter app) ---

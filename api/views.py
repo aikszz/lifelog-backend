@@ -1,50 +1,36 @@
-
 import logging
 
 from django.contrib.auth import get_user_model
-from django.http import JsonResponse
-from django.views.decorators.http import require_GET
-
-from rest_framework import viewsets, generics, permissions, status
+from django.db import transaction
+from firebase_admin import auth as firebase_auth
+from rest_framework import generics, mixins, permissions, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent
+from .firebase_client import get_firebase_app
+from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent, Notification
 from .serializers import (
-    RegisterSerializer,
     UserProfileSerializer,
     LifeItemSerializer,
     ReminderSerializer,
     TaskSerializer,
     SubscriptionSerializer,
     CalendarEventSerializer,
+    NotificationSerializer,
     CaptureAnalyzeSerializer,
     VoiceParseSerializer,
 )
-
 from .services import analyze_document_image, parse_voice_command, ExtractionError
-
-from .firebase_client import db
-from .notification_service import (
-    create_notification,
-    list_notifications,
-    mark_notification_read,
-    delete_notification,
-)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
-class RegisterView(generics.CreateAPIView):
-    """POST /api/auth/register/ — public, creates a new user."""
-    queryset = User.objects.all()
-    serializer_class = RegisterSerializer
-    permission_classes = [permissions.AllowAny]
-
-
-class UserProfileView(generics.RetrieveUpdateAPIView):
-    """GET/PATCH /api/auth/me/ — the logged-in user's own profile."""
+class UserProfileView(generics.RetrieveUpdateDestroyAPIView):
+    """GET/PATCH /api/auth/me/ — the logged-in user's profile.
+    DELETE /api/auth/me/ — delete the account (Firebase login + all data)."""
 
     serializer_class = UserProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -52,64 +38,126 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
     def get_object(self):
         return self.request.user
 
+    def perform_destroy(self, instance):
+        # Remove the Firebase login first: if that fails we keep the data
+        # and the user can retry, instead of orphaning a login.
+        if instance.firebase_uid:
+            try:
+                firebase_auth.delete_user(instance.firebase_uid, app=get_firebase_app())
+            except firebase_auth.UserNotFoundError:
+                pass
+        instance.delete()  # cascades to every feature table + notifications
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except Exception:
+            logger.exception("Account deletion failed")
+            return Response(
+                {"error": "Could not delete account. Please try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
 
 class UserScopedModelViewSet(viewsets.ModelViewSet):
-    """Users should only see and edit their own records."""
+    """Users only see and edit their own records."""
 
     def get_queryset(self):
         return self.queryset.filter(user=self.request.user)
 
 
-class LifeItemViewSet(UserScopedModelViewSet):
-    queryset = LifeItem.objects.all()
-    serializer_class = LifeItemSerializer
-    filterset_fields = ["status", "category"]
+class NotifyOnCreateMixin:
+    """Create a Notification in the SAME transaction as the record, so the
+    two can never disagree."""
 
-
-
-class ReminderViewSet(UserScopedModelViewSet):
-    queryset = Reminder.objects.all()
-    serializer_class = ReminderSerializer
+    notify_title = ""
+    notify_message = ""
+    notify_type = ""
 
     def perform_create(self, serializer):
-        # Save the reminder to the existing Django database.
-        reminder = serializer.save()
-
-        # Add a separate notification to Firestore.
-        # If Firestore is unavailable, keep the saved reminder.
-        try:
-            create_notification(
-                user_id=self.request.user.pk,
-                title="Reminder created",
-                message="A new reminder was added to your LifeLog.",
-                notification_type="reminder",
-                related_object_type="reminder",
-                related_object_id=reminder.pk,
-            )
-        except Exception:
-            logger.exception(
-                "Reminder saved, but its notification could not be created."
+        with transaction.atomic():
+            obj = serializer.save()
+            Notification.objects.create(
+                user=self.request.user,
+                title=self.notify_title,
+                message=self.notify_message,
+                notification_type=self.notify_type,
+                related_object_type=self.notify_type,
+                related_object_id=str(obj.pk),
             )
 
+
+class LifeItemViewSet(NotifyOnCreateMixin, UserScopedModelViewSet):
+    queryset = LifeItem.objects.prefetch_related("extracted_fields")
+    serializer_class = LifeItemSerializer
+    filterset_fields = ["status", "category"]
+    notify_title = "Item saved"
+    notify_message = "A new item has been saved to your LifeLog."
+    notify_type = "life_item"
+
+
+class ReminderViewSet(NotifyOnCreateMixin, UserScopedModelViewSet):
+    queryset = Reminder.objects.all()
+    serializer_class = ReminderSerializer
+    filterset_fields = ["status", "life_item"]
+    notify_title = "Reminder created"
+    notify_message = "A new reminder was added to your LifeLog."
+    notify_type = "reminder"
 
 
 class TaskViewSet(UserScopedModelViewSet):
     queryset = Task.objects.all()
     serializer_class = TaskSerializer
+    filterset_fields = ["status", "priority", "life_item"]
 
 
-class SubscriptionViewSet(UserScopedModelViewSet):
+class SubscriptionViewSet(NotifyOnCreateMixin, UserScopedModelViewSet):
     queryset = Subscription.objects.all()
     serializer_class = SubscriptionSerializer
+    filterset_fields = ["status", "billing_frequency"]
+    notify_title = "Subscription added"
+    notify_message = "A new subscription has been added to your LifeLog."
+    notify_type = "subscription"
 
 
 class CalendarEventViewSet(UserScopedModelViewSet):
     queryset = CalendarEvent.objects.all()
     serializer_class = CalendarEventSerializer
+    filterset_fields = ["life_item"]
+
+
+class NotificationViewSet(mixins.ListModelMixin, mixins.DestroyModelMixin, viewsets.GenericViewSet):
+    """
+    GET    /api/notifications/             list (newest first, paginated)
+    DELETE /api/notifications/<id>/        delete one
+    PATCH  /api/notifications/<id>/read/   mark one as read
+    POST   /api/notifications/read-all/    mark all as read
+    """
+
+    serializer_class = NotificationSerializer
+    filterset_fields = ["is_read", "notification_type"]
+
+    def get_queryset(self):
+        return Notification.objects.filter(user=self.request.user)
+
+    @action(detail=True, methods=["patch"], url_path="read")
+    def read(self, request, pk=None):
+        notification = self.get_object()
+        notification.is_read = True
+        notification.save(update_fields=["is_read", "updated_at"])
+        return Response(self.get_serializer(notification).data)
+
+    @action(detail=False, methods=["post"], url_path="read-all")
+    def read_all(self, request):
+        updated = self.get_queryset().filter(is_read=False).update(is_read=True)
+        return Response({"updated": updated})
 
 
 class CaptureAnalyzeView(APIView):
-    """Analyze an uploaded document image."""
+    """Analyze an uploaded document image (does NOT save anything)."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "ai"
 
     def post(self, request):
         serializer = CaptureAnalyzeSerializer(data=request.data)
@@ -121,10 +169,7 @@ class CaptureAnalyzeView(APIView):
                 media_type=serializer.validated_data["media_type"],
             )
         except ExtractionError as exc:
-            return Response(
-                {"error": str(exc)},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
+            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
         return Response(result, status=status.HTTP_200_OK)
 
@@ -132,130 +177,19 @@ class CaptureAnalyzeView(APIView):
 class VoiceParseView(APIView):
     """Parse a voice command into a structured task suggestion."""
 
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "ai"
+
     def post(self, request):
         serializer = VoiceParseSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         try:
             result = parse_voice_command(
-                text=serializer.validated_data["text"]
+                text=serializer.validated_data["text"],
+                today=serializer.validated_data.get("today"),
             )
         except ExtractionError as exc:
-            return Response(
-                {"error": str(exc)},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
+            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
         return Response(result, status=status.HTTP_200_OK)
-
-
-@require_GET
-def firebase_connection_test(request):
-    """Temporary endpoint to test Firestore connectivity."""
-
-    try:
-        # Read-only check; works even if Firestore is empty.
-        list(db.collections())
-
-        return JsonResponse({
-            "connected": True,
-            "message": "Django connected to Firebase successfully.",
-        })
-
-    except Exception:
-        logger.exception("Firebase connection test failed")
-
-        return JsonResponse(
-            {
-                "connected": False,
-                "message": "Firebase connection failed. Check server logs.",
-            },
-            status=500,
-        )
-
-
-
-class NotificationListView(APIView):
-    """GET /api/notifications/ — list the logged-in user's notifications."""
-
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        try:
-            notifications = list_notifications(
-                user_id=request.user.pk,
-            )
-
-            return Response(
-                {
-                    "count": len(notifications),
-                    "results": notifications,
-                },
-                status=status.HTTP_200_OK,
-            )
-
-        except Exception:
-            logger.exception("Could not retrieve notifications")
-
-            return Response(
-                {"error": "Could not retrieve notifications."},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-
-
-class NotificationMarkReadView(APIView):
-    """PATCH /api/notifications/<id>/read/ — mark one as read."""
-
-    permission_classes = [permissions.IsAuthenticated]
-
-    def patch(self, request, notification_id):
-        try:
-            notification = mark_notification_read(
-                user_id=request.user.pk,
-                notification_id=notification_id,
-            )
-
-            if notification is None:
-                return Response(
-                    {"error": "Notification not found."},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-
-            return Response(notification, status=status.HTTP_200_OK)
-
-        except Exception:
-            logger.exception("Could not mark notification as read")
-
-            return Response(
-                {"error": "Could not update notification."},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-
-
-class NotificationDeleteView(APIView):
-    """DELETE /api/notifications/<id>/ — delete one notification."""
-
-    permission_classes = [permissions.IsAuthenticated]
-
-    def delete(self, request, notification_id):
-        try:
-            deleted = delete_notification(
-                user_id=request.user.pk,
-                notification_id=notification_id,
-            )
-
-            if not deleted:
-                return Response(
-                    {"error": "Notification not found."},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-
-            return Response(status=status.HTTP_204_NO_CONTENT)
-
-        except Exception:
-            logger.exception("Could not delete notification")
-
-            return Response(
-                {"error": "Could not delete notification."},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
