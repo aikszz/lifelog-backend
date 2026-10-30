@@ -1,8 +1,18 @@
-# LifeLog Backend — Django + DRF (Phase 2)
+# LifeLog Backend — Django + DRF
 
-REST API backend for LifeLog. Handles auth, storing LifeItems/Reminders/
-Tasks/Subscriptions/CalendarEvents, and AI document understanding via
-Claude's vision API (called server-side — no API key ever ships to the app).
+REST API for LifeLog.
+
+- **Firebase Auth** — authentication only. Flutter signs the user in and
+  sends the Firebase ID token; this API verifies it.
+- **Neon Postgres** — all app data (LifeItems, Reminders, Tasks,
+  Subscriptions, CalendarEvents, Notifications).
+- **Gemini** — document / voice understanding, called server-side.
+
+```
+Flutter ── sign in ──▶ Firebase Auth ──▶ ID token
+Flutter ── Authorization: Bearer <ID token> ──▶ Django API
+Django: verify_id_token ─▶ find/create local user by firebase uid ─▶ Neon
+```
 
 ## Local setup
 
@@ -11,69 +21,61 @@ python -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 
-cp .env.example .env            # then edit .env and set ANTHROPIC_API_KEY
+cp .env.example .env            # then fill it in
 python manage.py migrate
-python manage.py createsuperuser   # optional, for /admin/
 python manage.py runserver
 ```
 
-API is now live at `http://127.0.0.1:8000/api/`. Admin panel (to eyeball
-captured data while testing) at `http://127.0.0.1:8000/admin/`.
+With no `DATABASE_URL` it uses local SQLite. To use Neon locally put the
+Neon string in `DATABASE_URL`. `FIREBASE_SERVICE_ACCOUNT_JSON` is only needed
+when a request actually has to verify a token (the tests mock it).
 
-No `DATABASE_URL` set → falls back to local SQLite automatically, so you
-can start developing with zero database setup.
+`python manage.py createsuperuser` works for `/admin/`; those admin users log
+in with a normal password and have no Firebase uid.
 
 ## Endpoints
 
-| Method | Path                        | Purpose                                 |
-|--------|-----------------------------|------------------------------------------|
-| POST   | `/api/auth/register/`       | Create a user                           |
-| POST   | `/api/auth/login/`          | Get JWT access + refresh tokens         |
-| POST   | `/api/auth/refresh/`        | Refresh an expired access token         |
-| POST   | `/api/capture/analyze/`     | Send an image, get AI-extracted fields (does NOT save) |
-| GET/POST | `/api/life-items/`         | List / create captured items            |
-| GET/PATCH/DELETE | `/api/life-items/{id}/` | Read / edit / delete one item      |
-| ...    | `/api/reminders/`, `/api/tasks/`, `/api/subscriptions/`, `/api/calendar-events/` | Standard CRUD, all scoped to the logged-in user |
+All endpoints need `Authorization: Bearer <firebase_id_token>`.
 
-All endpoints except register/login require a `Authorization: Bearer <access_token>` header.
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET/PATCH/DELETE | `/api/auth/me/` | Profile; DELETE removes the Firebase login + all data |
+| POST | `/api/capture/analyze/` | Image → AI-extracted fields (does NOT save) |
+| POST | `/api/voice/parse/` | Voice text → task suggestion (`today` optional, phone's date) |
+| CRUD | `/api/life-items/` | `?status=` `?category=`; accepts nested `extracted_fields` |
+| CRUD | `/api/reminders/`, `/api/tasks/`, `/api/subscriptions/`, `/api/calendar-events/` | Scoped to the logged-in user |
+| GET | `/api/notifications/` | List (paginated) |
+| PATCH | `/api/notifications/<id>/read/` | Mark one read |
+| POST | `/api/notifications/read-all/` | Mark all read |
+| DELETE | `/api/notifications/<id>/` | Delete one |
 
-### Example: the capture → confirm flow against this API
+There is no register / login / refresh endpoint any more — Firebase does that.
 
-1. Flutter app takes a photo, base64-encodes it.
-2. `POST /api/capture/analyze/` with `{ "image_base64": "..." }` → Claude
-   returns structured JSON (document type, dates, amount, category, etc).
-3. App shows this in the "AI Found" confirmation sheet (already built in
-   Phase 1's Capture screen) — user can edit before saving.
-4. On Confirm, app calls `POST /api/life-items/` with the (possibly
-   edited) fields to actually persist it.
+## Deploying (Render + Neon)
 
-This matches the spec's "never silently save based on uncertain AI
-extraction" requirement (section 3, Step 4) — analysis and saving are
-two separate calls.
+1. Create the Neon project. Copy both connection strings: **pooled**
+   (`-pooler` host) and **direct**.
+2. Firebase console → Project settings → Service accounts → generate a key.
+   Paste the JSON, collapsed to one line, into Render.
+3. Render: **New > Blueprint** from this repo, then set these env vars:
+   `DATABASE_URL` (pooled), `DATABASE_URL_UNPOOLED` (direct),
+   `FIREBASE_SERVICE_ACCOUNT_JSON`, `GEMINI_API_KEY`.
+4. Point the Flutter app's API base URL at the Render URL.
 
-## Deploying to Render (free tier)
+Free-tier notes: Render's free web service sleeps after 15 min idle and Neon
+also auto-suspends, so the first request after a pause can take a while.
+Uploaded files (`original_file`) go to local disk, which is ephemeral on
+Render — move them to object storage before relying on them.
 
-1. Push this backend folder to its own GitHub repo (or a subfolder of
-   your monorepo — set Render's "Root Directory" accordingly).
-2. In Render: **New > Blueprint**, point it at the repo — it reads
-   `render.yaml` and provisions both the web service and a free Postgres
-   database automatically.
-3. In the Render dashboard, set `ANTHROPIC_API_KEY` manually (left out of
-   the blueprint on purpose so it's never committed to git).
-4. Once deployed, Render gives you a URL like
-   `https://lifelog-backend.onrender.com` — point the Flutter app's API
-   base URL at that.
+## Flutter side
 
-**Free-tier notes:** Render's free web service spins down after 15 min of
-inactivity (first request after that takes ~30-60s to wake up), and the
-free Postgres database expires after 90 days unless upgraded. Fine for
-development/demo; revisit before relying on this for real users.
+```dart
+final token = await FirebaseAuth.instance.currentUser!.getIdToken();
+headers['Authorization'] = 'Bearer $token';   // getIdToken() auto-refreshes
+```
 
-## Next steps
+## Tests
 
-- Wire the Flutter app's Capture screen to actually call `/api/capture/analyze/`
-  instead of showing mocked data, and Confirm to `POST /api/life-items/`
-- Add push notifications (currently reminders are just DB rows — nothing
-  triggers a device notification yet)
-- Swap local media storage for S3/Cloudinary before relying on file
-  uploads in production (Render's free-tier disk is ephemeral)
+```bash
+python manage.py test
+```

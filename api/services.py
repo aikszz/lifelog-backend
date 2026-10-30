@@ -14,9 +14,7 @@ import json
 import logging
 import random
 import time
-import logging
-
-
+from datetime import date
 
 from django.conf import settings
 from google import genai
@@ -124,10 +122,9 @@ def analyze_document_image(image_base64: str, media_type: str = "image/jpeg") ->
         raise ExtractionError("GEMINI_API_KEY is not configured on the server.")
 
     try:
-        image_bytes = base64.b64decode(image_base64)
-    except Exception as exc:  # network/auth/API errors
-        logger.exception("Gemini API request failed (document analysis)")
-        raise ExtractionError(f"Gemini API request failed: {exc}") from exc
+        image_bytes = base64.b64decode(image_base64, validate=True)
+    except Exception as exc:
+        raise ExtractionError("image_base64 is not valid base64 data.") from exc
 
     client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
@@ -179,22 +176,21 @@ If no date was mentioned at all, suggested_date is null. Never fabricate a date 
 that wasn't stated or clearly computable."""
 
 
-def parse_voice_command(text: str) -> dict:
+def parse_voice_command(text: str, today: date | None = None) -> dict:
     """Send transcribed voice text to Gemini and get back a structured
-    task suggestion. Mirrors analyze_document_image's pattern but for
-    text input instead of an image — spec section 8."""
+    task suggestion. Uses the same retry + model-fallback chain as
+    document analysis. `today` should be the phone's local date."""
     if not settings.GEMINI_API_KEY:
         raise ExtractionError("GEMINI_API_KEY is not configured on the server.")
 
-    import datetime
-    today_str = datetime.date.today().isoformat()
+    today_str = (today or date.today()).isoformat()
     prompt = VOICE_PARSE_SYSTEM_PROMPT.replace("{today}", today_str)
 
     client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
     try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
+        response = _generate_with_fallback(
+            client,
             contents=[text],
             config=types.GenerateContentConfig(
                 system_instruction=prompt,
@@ -203,6 +199,10 @@ def parse_voice_command(text: str) -> dict:
         )
     except Exception as exc:
         logger.exception("Gemini API request failed (voice parsing)")
+        if _is_retryable(exc):
+            raise ExtractionError(
+                "The AI service is busy right now. Please try again in a moment."
+            ) from exc
         raise ExtractionError(f"Gemini API request failed: {exc}") from exc
 
     raw_text = (response.text or "").strip()

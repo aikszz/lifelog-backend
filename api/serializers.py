@@ -1,37 +1,23 @@
 from django.contrib.auth import get_user_model
-from django.contrib.auth.password_validation import validate_password
+from django.db import transaction
 from rest_framework import serializers
 
-from .models import LifeItem, ExtractedData, Reminder, Task, Subscription, CalendarEvent
+from .models import (
+    LifeItem, ExtractedData, Reminder, Task, Subscription,
+    CalendarEvent, Notification,
+)
 
 User = get_user_model()
 
 
-class RegisterSerializer(serializers.ModelSerializer):
-    email = serializers.EmailField(required=False, allow_blank=True, max_length=254)
-    password = serializers.CharField(write_only=True, validators=[validate_password])
-
-    class Meta:
-        model = User
-        fields = ["id", "username", "email", "password"]
-
-    def create(self, validated_data):
-        return User.objects.create_user(
-            username=validated_data["username"],
-            email=validated_data.get("email", ""),
-            password=validated_data["password"],
-        )
-
-
 class UserProfileSerializer(serializers.ModelSerializer):
-    """Used by GET/PATCH /api/auth/me/ — lets a user view and edit
-    their own basic info. Username is intentionally read-only (it's
-    the login identifier); email/first_name/last_name are editable."""
+    """GET/PATCH /api/auth/me/. Email comes from Firebase, so it is
+    read-only here; names are editable."""
 
     class Meta:
         model = User
-        fields = ["id", "username", "email", "first_name", "last_name"]
-        read_only_fields = ["id", "username"]
+        fields = ["id", "email", "first_name", "last_name"]
+        read_only_fields = ["id", "email"]
 
 
 class ExtractedDataSerializer(serializers.ModelSerializer):
@@ -41,7 +27,9 @@ class ExtractedDataSerializer(serializers.ModelSerializer):
 
 
 class LifeItemSerializer(serializers.ModelSerializer):
-    extracted_fields = ExtractedDataSerializer(many=True, read_only=True)
+    # Writable so the "AI Found -> Confirm" step can save each field with
+    # its own confidence in the same request as the item.
+    extracted_fields = ExtractedDataSerializer(many=True, required=False)
 
     class Meta:
         model = LifeItem
@@ -51,12 +39,38 @@ class LifeItemSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["created_at", "updated_at"]
 
+    @transaction.atomic
+    def create(self, validated_data):
+        fields = validated_data.pop("extracted_fields", [])
+        validated_data["user"] = self.context["request"].user
+        item = super().create(validated_data)
+        ExtractedData.objects.bulk_create(ExtractedData(life_item=item, **f) for f in fields)
+        return item
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        fields = validated_data.pop("extracted_fields", None)
+        instance = super().update(instance, validated_data)
+        if fields is not None:  # replace the set only when the client sent it
+            instance.extracted_fields.all().delete()
+            ExtractedData.objects.bulk_create(ExtractedData(life_item=instance, **f) for f in fields)
+        return instance
+
+
+class OwnedLifeItemMixin:
+    """Stops a user linking their record to someone else's LifeItem."""
+
+    def validate_life_item(self, item):
+        if item is not None and item.user_id != self.context["request"].user.pk:
+            raise serializers.ValidationError("Invalid life item.")
+        return item
+
     def create(self, validated_data):
         validated_data["user"] = self.context["request"].user
         return super().create(validated_data)
 
 
-class ReminderSerializer(serializers.ModelSerializer):
+class ReminderSerializer(OwnedLifeItemMixin, serializers.ModelSerializer):
     class Meta:
         model = Reminder
         fields = [
@@ -64,12 +78,8 @@ class ReminderSerializer(serializers.ModelSerializer):
             "repeat_rule", "notification_time", "status",
         ]
 
-    def create(self, validated_data):
-        validated_data["user"] = self.context["request"].user
-        return super().create(validated_data)
 
-
-class TaskSerializer(serializers.ModelSerializer):
+class TaskSerializer(OwnedLifeItemMixin, serializers.ModelSerializer):
     class Meta:
         model = Task
         fields = [
@@ -77,12 +87,8 @@ class TaskSerializer(serializers.ModelSerializer):
             "due_date", "priority", "status",
         ]
 
-    def create(self, validated_data):
-        validated_data["user"] = self.context["request"].user
-        return super().create(validated_data)
 
-
-class SubscriptionSerializer(serializers.ModelSerializer):
+class SubscriptionSerializer(OwnedLifeItemMixin, serializers.ModelSerializer):
     class Meta:
         model = Subscription
         fields = [
@@ -90,12 +96,8 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             "billing_frequency", "next_renewal_date", "status",
         ]
 
-    def create(self, validated_data):
-        validated_data["user"] = self.context["request"].user
-        return super().create(validated_data)
 
-
-class CalendarEventSerializer(serializers.ModelSerializer):
+class CalendarEventSerializer(OwnedLifeItemMixin, serializers.ModelSerializer):
     class Meta:
         model = CalendarEvent
         fields = [
@@ -103,18 +105,33 @@ class CalendarEventSerializer(serializers.ModelSerializer):
             "end_date", "external_calendar_id",
         ]
 
-    def create(self, validated_data):
-        validated_data["user"] = self.context["request"].user
-        return super().create(validated_data)
+
+class NotificationSerializer(serializers.ModelSerializer):
+    # Same JSON shape the old Firestore notifications had.
+    id = serializers.CharField(read_only=True)
+    type = serializers.CharField(source="notification_type", read_only=True)
+
+    class Meta:
+        model = Notification
+        fields = [
+            "id", "title", "message", "type", "is_read",
+            "related_object_type", "related_object_id",
+            "created_at", "updated_at",
+        ]
+        read_only_fields = fields
 
 
 class CaptureAnalyzeSerializer(serializers.Serializer):
-    """Input for POST /api/capture/analyze/ — an image to send to Claude."""
-    image_base64 = serializers.CharField()
+    """Input for POST /api/capture/analyze/ — an image to send to Gemini."""
+    image_base64 = serializers.CharField(max_length=14_000_000)
     media_type = serializers.ChoiceField(
         choices=["image/jpeg", "image/png", "image/webp"], default="image/jpeg"
     )
 
+
 class VoiceParseSerializer(serializers.Serializer):
     """Input for POST /api/voice/parse/ — transcribed speech text."""
-    text = serializers.CharField()
+    text = serializers.CharField(max_length=2000)
+    # The phone's local date (YYYY-MM-DD) so "tomorrow" resolves in the
+    # user's timezone, not the server's (UTC).
+    today = serializers.DateField(required=False)
