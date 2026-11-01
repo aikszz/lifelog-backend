@@ -2,7 +2,8 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 
 from .views import (
-    UserProfileView, LifeItemViewSet, ReminderViewSet, TaskViewSet,
+    UserProfileView, UserSettingsView, LogoutAllView, ExportDataView,
+    LifeItemViewSet, ReminderViewSet, TaskViewSet,
     SubscriptionViewSet, CalendarEventViewSet, NotificationViewSet,
     CaptureAnalyzeView, VoiceParseView,
 )
@@ -19,6 +20,9 @@ router.register("notifications", NotificationViewSet, basename="notification")
 # Flutter app. The API only receives the Firebase ID token.
 urlpatterns = [
     path("auth/me/", UserProfileView.as_view(), name="user-profile"),
+    path("auth/logout-all/", LogoutAllView.as_view(), name="logout-all"),
+    path("auth/export/", ExportDataView.as_view(), name="export-data"),
+    path("settings/", UserSettingsView.as_view(), name="user-settings"),
     path("capture/analyze/", CaptureAnalyzeView.as_view(), name="capture-analyze"),
     path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),
     path("", include(router.urls)),

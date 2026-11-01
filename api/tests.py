@@ -1,10 +1,11 @@
+import time
 from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from .models import LifeItem, Notification
+from .models import LifeItem, Notification, Reminder, UserSettings
 
 User = get_user_model()
 
@@ -12,13 +13,15 @@ VERIFY = "api.authentication.auth.verify_id_token"
 APP = "api.authentication.get_firebase_app"
 
 
-def as_firebase_user(client, uid, email=""):
-    """Make `client` send a token that the mocked Firebase accepts as `uid`."""
+def as_firebase_user(client, uid, email="", **claims):
+    """Make `client` send a token that the mocked Firebase accepts as `uid`.
+    Extra keyword arguments override claims such as `auth_time` or `iat`."""
     client.credentials(HTTP_AUTHORIZATION=f"Bearer token-for-{uid}")
+    now = int(time.time())
 
     def fake_verify(token, app=None, check_revoked=False):
         if token == f"token-for-{uid}":
-            return {"uid": uid, "email": email}
+            return {"uid": uid, "email": email, "auth_time": now, "iat": now, **claims}
         raise ValueError("bad token")
 
     return fake_verify
@@ -60,8 +63,8 @@ class DataIsolationTests(TestCase):
         self.bob = User.objects.create_user("bob", firebase_uid="bob")
         self.client = APIClient()
 
-    def _as(self, uid):
-        return mock.patch(VERIFY, as_firebase_user(self.client, uid))
+    def _as(self, uid, **claims):
+        return mock.patch(VERIFY, as_firebase_user(self.client, uid, **claims))
 
     @mock.patch(APP)
     def test_user_cannot_see_other_users_items(self, _app):
@@ -128,3 +131,145 @@ class DataIsolationTests(TestCase):
         self.assertFalse(User.objects.filter(username="alice").exists())
         self.assertEqual(LifeItem.objects.count(), 0)
         self.assertEqual(Notification.objects.count(), 0)
+
+
+class AccountAndSettingsTests(TestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user("alice-uid", firebase_uid="alice-uid", email="a@x.com")
+        self.bob = User.objects.create_user("bob-uid", firebase_uid="bob-uid")
+        self.client = APIClient()
+
+    def _as(self, uid, **claims):
+        return mock.patch(VERIFY, as_firebase_user(self.client, uid, **claims))
+
+    # --- profile -----------------------------------------------------
+
+    @mock.patch(APP)
+    def test_placeholder_username_is_hidden_until_chosen(self, _app):
+        with self._as("alice-uid"):
+            self.assertEqual(self.client.get("/api/auth/me/").data["username"], "")
+
+    @mock.patch(APP)
+    def test_update_profile_fields(self, _app):
+        body = {"username": "alice.l", "first_name": "Alice", "bio": "  hi there  "}
+        with self._as("alice-uid"):
+            r = self.client.patch("/api/auth/me/", body, format="json")
+            self.assertEqual(r.status_code, 200, r.data)
+            self.assertEqual(r.data["username"], "alice.l")
+            self.assertEqual(r.data["bio"], "hi there")
+            # email stays owned by Firebase
+            r = self.client.patch("/api/auth/me/", {"email": "evil@x.com"}, format="json")
+            self.assertEqual(r.data["email"], "a@x.com")
+
+    @mock.patch(APP)
+    def test_username_rules(self, _app):
+        User.objects.filter(pk=self.bob.pk).update(username="taken_name")
+        with self._as("alice-uid"):
+            for bad in ["ab", "has space", "x" * 31, "bad!char", "Taken_Name"]:
+                r = self.client.patch("/api/auth/me/", {"username": bad}, format="json")
+                self.assertEqual(r.status_code, 400, bad)
+                self.assertIn("username", r.data)
+
+    # --- settings ----------------------------------------------------
+
+    @mock.patch(APP)
+    def test_settings_defaults_update_and_validation(self, _app):
+        with self._as("alice-uid"):
+            r = self.client.get("/api/settings/")
+            self.assertEqual(r.status_code, 200, r.data)
+            self.assertTrue(r.data["notify_in_app"])
+            self.assertEqual(r.data["date_format"], "mdy")
+
+            r = self.client.patch(
+                "/api/settings/",
+                {"timezone": "Asia/Manila", "week_start": "monday",
+                 "quiet_hours_enabled": True, "quiet_hours_start": "21:30:00"},
+                format="json",
+            )
+            self.assertEqual(r.status_code, 200, r.data)
+            self.assertEqual(r.data["timezone"], "Asia/Manila")
+
+            bad = self.client.patch("/api/settings/", {"timezone": "Mars/Base"}, format="json")
+            self.assertEqual(bad.status_code, 400)
+            bad = self.client.patch("/api/settings/", {"date_format": "nope"}, format="json")
+            self.assertEqual(bad.status_code, 400)
+
+        with self._as("bob-uid"):  # settings are per user
+            self.assertEqual(self.client.get("/api/settings/").data["timezone"], "UTC")
+
+    @mock.patch(APP)
+    def test_in_app_notifications_toggle_is_respected(self, _app):
+        with self._as("alice-uid"):
+            self.client.patch("/api/settings/", {"notify_in_app": False}, format="json")
+            r = self.client.post(
+                "/api/life-items/", {"title": "x", "source_type": "manual"}, format="json"
+            )
+            self.assertEqual(r.status_code, 201)
+            self.assertEqual(Notification.objects.filter(user=self.alice).count(), 0)
+
+            self.client.patch("/api/settings/", {"notify_in_app": True}, format="json")
+            self.client.post("/api/life-items/", {"title": "y", "source_type": "manual"}, format="json")
+            self.assertEqual(Notification.objects.filter(user=self.alice).count(), 1)
+
+    # --- export ------------------------------------------------------
+
+    @mock.patch(APP)
+    def test_export_contains_only_own_data(self, _app):
+        LifeItem.objects.create(user=self.alice, title="mine", source_type="manual")
+        LifeItem.objects.create(user=self.bob, title="theirs", source_type="manual")
+        with self._as("alice-uid"):
+            r = self.client.get("/api/auth/export/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r["Content-Disposition"])
+        self.assertEqual([i["title"] for i in r.data["life_items"]], ["mine"])
+        self.assertEqual(r.data["profile"]["email"], "a@x.com")
+        for key in ["tasks", "reminders", "subscriptions", "calendar_events", "notifications", "settings"]:
+            self.assertIn(key, r.data)
+
+    # --- sessions ----------------------------------------------------
+
+    @mock.patch("api.views.firebase_auth.revoke_refresh_tokens")
+    @mock.patch("api.views.get_firebase_app")
+    @mock.patch(APP)
+    def test_logout_all_rejects_older_tokens_but_not_new_ones(self, _app, _app2, revoke):
+        now = int(time.time())
+        with self._as("alice-uid", iat=now - 100):
+            self.assertEqual(self.client.get("/api/auth/me/").status_code, 200)
+            self.assertEqual(self.client.post("/api/auth/logout-all/").status_code, 200)
+            revoke.assert_called_once()
+            # the token the app was using is now dead
+            self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+        # a token from a fresh login (issued after the cut-off) works
+        with self._as("alice-uid", iat=now + 60):
+            self.assertEqual(self.client.get("/api/auth/me/").status_code, 200)
+
+    @mock.patch("api.views.firebase_auth.revoke_refresh_tokens", side_effect=RuntimeError("down"))
+    @mock.patch("api.views.get_firebase_app")
+    @mock.patch(APP)
+    def test_logout_all_failure_changes_nothing(self, _app, _app2, _revoke):
+        with self._as("alice-uid"):
+            r = self.client.post("/api/auth/logout-all/")
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(self.client.get("/api/auth/me/").status_code, 200)
+        self.alice.refresh_from_db()
+        self.assertIsNone(self.alice.sessions_revoked_at)
+
+    # --- delete account needs a recent sign-in -----------------------
+
+    @mock.patch("api.views.firebase_auth.delete_user")
+    @mock.patch("api.views.get_firebase_app")
+    @mock.patch(APP)
+    def test_delete_account_requires_recent_login(self, _app, _app2, delete_user):
+        old = int(time.time()) - 3600
+        with self._as("alice-uid", auth_time=old):
+            r = self.client.delete("/api/auth/me/")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.data["code"], "recent_login_required")
+        delete_user.assert_not_called()
+        self.assertTrue(User.objects.filter(pk=self.alice.pk).exists())
+
+        with self._as("alice-uid"):  # fresh sign-in
+            r = self.client.delete("/api/auth/me/")
+        self.assertEqual(r.status_code, 204)
+        self.assertFalse(User.objects.filter(pk=self.alice.pk).exists())
+        self.assertEqual(UserSettings.objects.count(), 0)

@@ -1,23 +1,73 @@
+import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from rest_framework import serializers
 
 from .models import (
     LifeItem, ExtractedData, Reminder, Task, Subscription,
-    CalendarEvent, Notification,
+    CalendarEvent, Notification, UserSettings,
 )
 
 User = get_user_model()
 
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.]{3,30}$")
+
 
 class UserProfileSerializer(serializers.ModelSerializer):
     """GET/PATCH /api/auth/me/. Email comes from Firebase, so it is
-    read-only here; names are editable."""
+    read-only here (the app changes it through Firebase, and the server
+    picks up the new address on the next request)."""
+
+    username = serializers.CharField(required=False, allow_blank=False, max_length=30)
 
     class Meta:
         model = User
-        fields = ["id", "email", "first_name", "last_name"]
+        fields = ["id", "email", "username", "first_name", "last_name", "bio"]
         read_only_fields = ["id", "email"]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Accounts start with the Firebase uid as a placeholder username;
+        # show it as "not chosen yet" instead of a random string.
+        if instance.firebase_uid and instance.username == instance.firebase_uid:
+            data["username"] = ""
+        return data
+
+    def validate_username(self, value):
+        value = value.strip()
+        if not USERNAME_RE.match(value):
+            raise serializers.ValidationError(
+                "Use 3-30 letters, numbers, dots or underscores."
+            )
+        taken = User.objects.filter(username__iexact=value).exclude(pk=self.instance.pk)
+        if taken.exists():
+            raise serializers.ValidationError("That username is already taken.")
+        return value
+
+    def validate_bio(self, value):
+        return value.strip()
+
+
+class UserSettingsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UserSettings
+        fields = [
+            "notify_email", "notify_in_app", "notify_task_reminders",
+            "summary_frequency", "quiet_hours_enabled",
+            "quiet_hours_start", "quiet_hours_end",
+            "language", "timezone", "date_format", "time_format",
+            "week_start", "default_screen", "updated_at",
+        ]
+        read_only_fields = ["updated_at"]
+
+    def validate_timezone(self, value):
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise serializers.ValidationError("Unknown time zone.")
+        return value
 
 
 class ExtractedDataSerializer(serializers.ModelSerializer):

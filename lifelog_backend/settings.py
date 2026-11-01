@@ -171,6 +171,7 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "user": "1000/hour",
         "ai": "30/hour",   # Gemini-backed endpoints (capture/voice) cost money
+        "export": "5/hour",  # data export builds a big response
     },
 }
 

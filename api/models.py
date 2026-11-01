@@ -5,6 +5,8 @@ fields with confidence scores; Reminder, Task, Subscription and
 CalendarEvent are all optionally linked back to the LifeItem they
 came from, so every reminder/task/event can trace to its source doc.
 """
+import datetime
+
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.db import models
@@ -21,9 +23,73 @@ class User(AbstractUser):
     """
 
     firebase_uid = models.CharField(max_length=128, unique=True, null=True, blank=True)
+    bio = models.CharField(max_length=300, blank=True)
+    # "Log out of all devices": any Firebase ID token issued at or before
+    # this moment is rejected, so the logout is immediate (not up to 1 hour).
+    sessions_revoked_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return self.email or self.username
+
+
+class UserSettings(models.Model):
+    """Per-user preferences, kept in Neon so they follow the user to any
+    device. Look and feel (theme, font size) stays on the device instead."""
+
+    class SummaryFrequency(models.TextChoices):
+        NONE = "none", "Off"
+        DAILY = "daily", "Daily"
+        WEEKLY = "weekly", "Weekly"
+
+    class DateFormat(models.TextChoices):
+        MDY = "mdy", "Month/Day/Year"
+        DMY = "dmy", "Day/Month/Year"
+        YMD = "ymd", "Year-Month-Day"
+
+    class TimeFormat(models.TextChoices):
+        H12 = "12h", "12-hour"
+        H24 = "24h", "24-hour"
+
+    class WeekStart(models.TextChoices):
+        SUNDAY = "sunday", "Sunday"
+        MONDAY = "monday", "Monday"
+        SATURDAY = "saturday", "Saturday"
+
+    class DefaultScreen(models.TextChoices):
+        HOME = "home", "Home"
+        INBOX = "inbox", "Inbox"
+        TASKS = "tasks", "Tasks"
+        CALENDAR = "calendar", "Calendar"
+
+    class Language(models.TextChoices):
+        EN = "en", "English"  # add more here as translations are written
+
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="settings")
+
+    # Notifications
+    notify_email = models.BooleanField(default=True)
+    notify_in_app = models.BooleanField(default=True, help_text="Push and in-app notifications")
+    notify_task_reminders = models.BooleanField(default=True)
+    summary_frequency = models.CharField(max_length=10, choices=SummaryFrequency.choices, default=SummaryFrequency.NONE)
+    quiet_hours_enabled = models.BooleanField(default=False)
+    quiet_hours_start = models.TimeField(default=datetime.time(22, 0))
+    quiet_hours_end = models.TimeField(default=datetime.time(7, 0))
+
+    # Preferences
+    language = models.CharField(max_length=10, choices=Language.choices, default=Language.EN)
+    timezone = models.CharField(max_length=64, default="UTC")
+    date_format = models.CharField(max_length=3, choices=DateFormat.choices, default=DateFormat.MDY)
+    time_format = models.CharField(max_length=3, choices=TimeFormat.choices, default=TimeFormat.H12)
+    week_start = models.CharField(max_length=10, choices=WeekStart.choices, default=WeekStart.SUNDAY)
+    default_screen = models.CharField(max_length=10, choices=DefaultScreen.choices, default=DefaultScreen.HOME)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name_plural = "user settings"
+
+    def __str__(self):
+        return f"Settings for {self.user_id}"
 
 
 class LifeItem(models.Model):
