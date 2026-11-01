@@ -26,6 +26,7 @@ class User(AbstractUser):
     bio = models.CharField(max_length=300, blank=True)
     # "Log out of all devices": any Firebase ID token issued at or before
     # this moment is rejected, so the logout is immediate (not up to 1 hour).
+    avatar = models.TextField(blank=True)
     sessions_revoked_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
