@@ -2,6 +2,7 @@ import logging
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.utils import timezone
 from firebase_admin import auth as firebase_auth
 from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.decorators import action
@@ -10,9 +11,13 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from .firebase_client import get_firebase_app
-from .models import LifeItem, Reminder, Task, Subscription, CalendarEvent, Notification
+from .models import (
+    LifeItem, Reminder, Task, Subscription, CalendarEvent, Notification, UserSettings,
+)
+from .permissions import RecentLoginRequired
 from .serializers import (
     UserProfileSerializer,
+    UserSettingsSerializer,
     LifeItemSerializer,
     ReminderSerializer,
     TaskSerializer,
@@ -34,6 +39,13 @@ class UserProfileView(generics.RetrieveUpdateDestroyAPIView):
 
     serializer_class = UserProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        perms = super().get_permissions()
+        if self.request.method == "DELETE":
+            # The app asks for the password again and sends a fresh token.
+            perms.append(RecentLoginRequired())
+        return perms
 
     def get_object(self):
         return self.request.user
@@ -59,6 +71,70 @@ class UserProfileView(generics.RetrieveUpdateDestroyAPIView):
             )
 
 
+class UserSettingsView(generics.RetrieveUpdateAPIView):
+    """GET/PATCH /api/settings/ — notification and preference settings.
+    The row is created with defaults the first time it is read."""
+
+    serializer_class = UserSettingsSerializer
+
+    def get_object(self):
+        obj, _ = UserSettings.objects.get_or_create(user=self.request.user)
+        return obj
+
+
+class LogoutAllView(APIView):
+    """POST /api/auth/logout-all/ — sign this account out everywhere.
+
+    Revokes the Firebase refresh tokens (so no device can get a new token)
+    and records a cut-off so tokens already issued stop working right away.
+    The app signs out locally after calling this."""
+
+    def post(self, request):
+        user = request.user
+        if user.firebase_uid:
+            try:
+                firebase_auth.revoke_refresh_tokens(user.firebase_uid, app=get_firebase_app())
+            except Exception:
+                logger.exception("Could not revoke Firebase sessions")
+                return Response(
+                    {"error": "Could not log out of all devices. Please try again."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        user.sessions_revoked_at = timezone.now()
+        user.save(update_fields=["sessions_revoked_at"])
+        return Response({"ok": True})
+
+
+class ExportDataView(APIView):
+    """GET /api/auth/export/ — everything we store about the user, as JSON."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "export"
+
+    def get(self, request):
+        user = request.user
+        ctx = {"request": request}
+        settings_obj, _ = UserSettings.objects.get_or_create(user=user)
+
+        def rows(queryset, serializer):
+            return serializer(queryset.filter(user=user), many=True, context=ctx).data
+
+        data = {
+            "exported_at": timezone.now().isoformat(),
+            "profile": UserProfileSerializer(user, context=ctx).data,
+            "settings": UserSettingsSerializer(settings_obj, context=ctx).data,
+            "life_items": rows(LifeItem.objects.prefetch_related("extracted_fields"), LifeItemSerializer),
+            "tasks": rows(Task.objects.all(), TaskSerializer),
+            "reminders": rows(Reminder.objects.all(), ReminderSerializer),
+            "subscriptions": rows(Subscription.objects.all(), SubscriptionSerializer),
+            "calendar_events": rows(CalendarEvent.objects.all(), CalendarEventSerializer),
+            "notifications": rows(Notification.objects.all(), NotificationSerializer),
+        }
+        response = Response(data)
+        response["Content-Disposition"] = 'attachment; filename="lifelog-export.json"'
+        return response
+
+
 class UserScopedModelViewSet(viewsets.ModelViewSet):
     """Users only see and edit their own records."""
 
@@ -77,14 +153,16 @@ class NotifyOnCreateMixin:
     def perform_create(self, serializer):
         with transaction.atomic():
             obj = serializer.save()
-            Notification.objects.create(
-                user=self.request.user,
-                title=self.notify_title,
-                message=self.notify_message,
-                notification_type=self.notify_type,
-                related_object_type=self.notify_type,
-                related_object_id=str(obj.pk),
-            )
+            prefs = UserSettings.objects.filter(user=self.request.user).first()
+            if prefs is None or prefs.notify_in_app:  # respect the Settings toggle
+                Notification.objects.create(
+                    user=self.request.user,
+                    title=self.notify_title,
+                    message=self.notify_message,
+                    notification_type=self.notify_type,
+                    related_object_type=self.notify_type,
+                    related_object_id=str(obj.pk),
+                )
 
 
 class LifeItemViewSet(NotifyOnCreateMixin, UserScopedModelViewSet):

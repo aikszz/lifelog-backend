@@ -7,3 +7,6 @@ db.sqlite3
 .env
 staticfiles/
 media/
+node_modules/
+package.json
+package-lock.json

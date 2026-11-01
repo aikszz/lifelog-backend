@@ -56,8 +56,14 @@ class FirebaseAuthentication(BaseAuthentication):
             logger.info("Firebase token rejected: %s", exc)
             raise AuthenticationFailed("Invalid or expired Firebase token.")
 
-        return self._get_or_create_user(decoded), decoded
+        user = self._get_or_create_user(decoded)
 
+        # "Log out of all devices": reject tokens issued before the cut-off.
+        revoked_at = user.sessions_revoked_at
+        if revoked_at is not None and int(decoded.get("iat", 0)) <= int(revoked_at.timestamp()):
+            raise AuthenticationFailed("Session was signed out. Please log in again.")
+
+        return user, decoded
     @staticmethod
     def _get_or_create_user(decoded):
         User = get_user_model()
