@@ -169,6 +169,26 @@ class AccountAndSettingsTests(TestCase):
                 r = self.client.patch("/api/auth/me/", {"username": bad}, format="json")
                 self.assertEqual(r.status_code, 400, bad)
                 self.assertIn("username", r.data)
+                
+    @mock.patch(APP)
+    def test_avatar_validation(self, _app):
+        import base64
+
+        jpeg = base64.b64encode(b"\xff\xd8\xff\xe0" + b"0" * 50).decode()
+        gif = base64.b64encode(b"GIF89a" + b"0" * 50).decode()
+        with self._as("alice-uid"):
+            ok = self.client.patch("/api/auth/me/", {"avatar": jpeg}, format="json")
+            self.assertEqual(ok.status_code, 200, ok.data)
+            self.assertEqual(self.client.get("/api/auth/me/").data["avatar"], jpeg)
+
+            for bad in ["not base64!!", gif, "A" * 250_001]:
+                r = self.client.patch("/api/auth/me/", {"avatar": bad}, format="json")
+                self.assertEqual(r.status_code, 400, bad[:20])
+                self.assertIn("avatar", r.data)
+
+            cleared = self.client.patch("/api/auth/me/", {"avatar": ""}, format="json")
+            self.assertEqual(cleared.status_code, 200)
+            self.assertEqual(cleared.data["avatar"], "")
 
     # --- settings ----------------------------------------------------
 

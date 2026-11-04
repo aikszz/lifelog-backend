@@ -1,3 +1,5 @@
+import base64
+import binascii
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,6 +15,7 @@ from .models import (
 User = get_user_model()
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.]{3,30}$")
+AVATAR_MAX_CHARS = 250_000  # ~185 KB of image data
 
 
 class UserProfileSerializer(serializers.ModelSerializer):
@@ -21,10 +24,11 @@ class UserProfileSerializer(serializers.ModelSerializer):
     picks up the new address on the next request)."""
 
     username = serializers.CharField(required=False, allow_blank=False, max_length=30)
+    avatar = serializers.CharField(required=False, allow_blank=True)
 
     class Meta:
         model = User
-        fields = ["id", "email", "username", "first_name", "last_name", "bio"]
+        fields = ["id", "email", "username", "first_name", "last_name", "bio", "avatar"]
         read_only_fields = ["id", "email"]
 
     def to_representation(self, instance):
@@ -48,6 +52,20 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def validate_bio(self, value):
         return value.strip()
+        
+    def validate_avatar(self, value):
+        value = value.strip()
+        if not value:
+            return ""  # empty string removes the photo
+        if len(value) > AVATAR_MAX_CHARS:
+            raise serializers.ValidationError("That photo is too large.")
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError):
+            raise serializers.ValidationError("That photo could not be read.")
+        if not (raw.startswith(b"\xff\xd8\xff") or raw.startswith(b"\x89PNG\r\n\x1a\n")):
+            raise serializers.ValidationError("Photo must be a JPEG or PNG image.")
+        return value
 
 
 class UserSettingsSerializer(serializers.ModelSerializer):
