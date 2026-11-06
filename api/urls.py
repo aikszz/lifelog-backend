@@ -4,7 +4,7 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     UserProfileView, UserSettingsView, LogoutAllView, ExportDataView, LifeItemViewSet, ReminderViewSet, TaskViewSet,
     SubscriptionViewSet, CalendarEventViewSet, NotificationViewSet,
-    CaptureAnalyzeView, VoiceParseView, QuickAddView, CaptureCommitView,
+    CaptureAnalyzeView, VoiceParseView, QuickAddView, CaptureCommitView, PhotoDraftView,
 )
 
 router = DefaultRouter()
@@ -24,6 +24,7 @@ urlpatterns = [
     path("settings/", UserSettingsView.as_view(), name="user-settings"),
     path("capture/analyze/", CaptureAnalyzeView.as_view(), name="capture-analyze"),
     path("capture/quick-add/", QuickAddView.as_view(), name="capture-quick-add"),
+    path("capture/photo-draft/", PhotoDraftView.as_view(), name="capture-photo-draft"),
     path("capture/commit/", CaptureCommitView.as_view(), name="capture-commit"),
     path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),
     path("", include(router.urls)),

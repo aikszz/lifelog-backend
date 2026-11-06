@@ -27,7 +27,10 @@ from .serializers import (
     CaptureAnalyzeSerializer,
     VoiceParseSerializer,
 )
-from .quickadd import CommitSerializer, QuickAddRequestSerializer, build_draft, commit_draft
+from .quickadd import (
+    CommitSerializer, PhotoDraftRequestSerializer, QuickAddRequestSerializer,
+    build_draft, build_photo_draft, commit_draft,
+)
 from .services import analyze_document_image, parse_voice_command, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -302,3 +305,21 @@ class CaptureCommitView(APIView):
         serializer.is_valid(raise_exception=True)
         result = commit_draft(request.user, serializer.validated_data)
         return Response(result, status=status.HTTP_201_CREATED)
+
+
+class PhotoDraftView(APIView):
+    """POST /api/capture/photo-draft/ — read a document photo and return a
+    DRAFT for the review card. Nothing is saved, and the photo is not kept."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "ai"
+
+    def post(self, request):
+        serializer = PhotoDraftRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        v = serializer.validated_data
+        try:
+            draft = build_photo_draft(request.user, v["image_base64"], v["media_type"], v["now"])
+        except ExtractionError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(draft, status=status.HTTP_200_OK)
