@@ -27,6 +27,7 @@ from .serializers import (
     CaptureAnalyzeSerializer,
     VoiceParseSerializer,
 )
+from .quickadd import CommitSerializer, QuickAddRequestSerializer, build_draft, commit_draft
 from .services import analyze_document_image, parse_voice_command, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -271,3 +272,33 @@ class VoiceParseView(APIView):
             return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
         return Response(result, status=status.HTTP_200_OK)
+
+
+class QuickAddView(APIView):
+    """POST /api/capture/quick-add/ — turn a typed note into a DRAFT.
+    The AI only suggests; nothing is saved here."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "ai"
+
+    def post(self, request):
+        serializer = QuickAddRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            draft = build_draft(
+                request.user, serializer.validated_data["text"], serializer.validated_data["now"],
+            )
+        except ExtractionError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(draft, status=status.HTTP_200_OK)
+
+
+class CaptureCommitView(APIView):
+    """POST /api/capture/commit/ — save what the person approved on the
+    review card, all in one transaction."""
+
+    def post(self, request):
+        serializer = CommitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = commit_draft(request.user, serializer.validated_data)
+        return Response(result, status=status.HTTP_201_CREATED)

@@ -2,10 +2,9 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 
 from .views import (
-    UserProfileView, UserSettingsView, LogoutAllView, ExportDataView,
-    LifeItemViewSet, ReminderViewSet, TaskViewSet,
+    UserProfileView, UserSettingsView, LogoutAllView, ExportDataView, LifeItemViewSet, ReminderViewSet, TaskViewSet,
     SubscriptionViewSet, CalendarEventViewSet, NotificationViewSet,
-    CaptureAnalyzeView, VoiceParseView,
+    CaptureAnalyzeView, VoiceParseView, QuickAddView, CaptureCommitView,
 )
 
 router = DefaultRouter()
@@ -24,6 +23,8 @@ urlpatterns = [
     path("auth/export/", ExportDataView.as_view(), name="export-data"),
     path("settings/", UserSettingsView.as_view(), name="user-settings"),
     path("capture/analyze/", CaptureAnalyzeView.as_view(), name="capture-analyze"),
+    path("capture/quick-add/", QuickAddView.as_view(), name="capture-quick-add"),
+    path("capture/commit/", CaptureCommitView.as_view(), name="capture-commit"),
     path("voice/parse/", VoiceParseView.as_view(), name="voice-parse"),
     path("", include(router.urls)),
 ]
