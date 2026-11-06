@@ -393,7 +393,7 @@ class QuickAddTests(TestCase):
         d = self._draft({"kind": "subscription", "title": "Netflix", "category": "subscription",
                          "provider": "netflix", "amount": "₱549", "billing_frequency": "monthly",
                          "date": self.day.isoformat()})
-        self.assertEqual(d["subscription"]["amount"], None)  # "₱549" is not a clean number
+        self.assertEqual(d["subscription"]["amount"], "549.00")  # currency symbol is ignored
         d = self._draft({"kind": "subscription", "title": "Netflix", "provider": "netflix",
                          "amount": "549.5", "date": self.day.isoformat()})
         self.assertEqual(d["subscription"]["amount"], "549.50")
@@ -548,3 +548,94 @@ class QuickAddTests(TestCase):
             for body in bad:
                 self.assertEqual(self.client.post("/api/capture/commit/", body, format="json").status_code, 400)
         self.assertEqual(LifeItem.objects.count(), 0)
+
+
+class PhotoDraftTests(TestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user("alice-uid", firebase_uid="alice-uid")
+        self.client = APIClient()
+        self.now = phone_now()
+        self.soon = (self.now + timedelta(days=40)).date()
+        self.later = (self.now + timedelta(days=400)).date()
+        self.old = (self.now - timedelta(days=30)).date()
+
+    def _draft(self, analysis):
+        return quickadd.draft_from_analysis(self.alice, analysis, self.now)
+
+    def test_warranty_receipt_becomes_all_day_event_on_earliest_future_date(self):
+        d = self._draft({
+            "document_type": "Electronics Receipt", "category": "warranty", "title": "Laptop",
+            "summary": "Bought a laptop.", "merchant_or_company": "TechShop", "amount": "₱39,990.00",
+            "important_dates": [
+                {"label": "Warranty ends", "date": self.later.isoformat()},
+                {"label": "Return deadline", "date": self.soon.isoformat()},
+                {"label": "Purchased", "date": self.old.isoformat()},
+            ],
+            "is_recurring": False, "confidence": 0.8,
+        })
+        self.assertEqual(d["kind"], "event")
+        self.assertTrue(d["event"]["all_day"])
+        self.assertTrue(d["event"]["start"].startswith(self.soon.isoformat()))
+        self.assertIn("Return deadline", d["item"]["title"])
+        self.assertIn("Warranty ends: " + self.later.isoformat(), d["item"]["summary"])
+        self.assertIn("TechShop", d["item"]["summary"])
+        self.assertEqual([r["label"] for r in d["reminders"]], ["1 day before"])
+
+    def test_recurring_becomes_subscription_with_amount_and_frequency(self):
+        d = self._draft({
+            "category": "subscription", "title": "Netflix", "merchant_or_company": "Netflix",
+            "amount": "549.00", "is_recurring": True, "recurring_frequency": "monthly",
+            "important_dates": [{"label": "Next billing", "date": self.soon.isoformat()}],
+        })
+        self.assertEqual(d["kind"], "subscription")
+        self.assertEqual(d["subscription"]["amount"], "549.00")
+        self.assertEqual(d["subscription"]["billing_frequency"], "monthly")
+        self.assertEqual(d["subscription"]["next_renewal_date"], self.soon.isoformat())
+
+    def test_bill_becomes_task(self):
+        d = self._draft({"category": "bill", "title": "Electric bill",
+                         "important_dates": [{"label": "Due", "date": self.soon.isoformat()}]})
+        self.assertEqual(d["kind"], "bill")
+        self.assertIsNotNone(d["task"])
+
+    def test_only_past_dates_or_none_saves_as_note_and_explains(self):
+        d = self._draft({"title": "Old receipt", "important_dates": [{"label": "Bought", "date": self.old.isoformat()}]})
+        self.assertEqual(d["kind"], "note")
+        self.assertFalse(d["has_actions"])
+        self.assertIn("dates_in_past", [w["code"] for w in d["warnings"]])
+        d = self._draft({"title": "Photo"})
+        self.assertEqual(d["kind"], "note")
+        self.assertEqual(d["questions"], [])
+
+    def test_junk_analysis_does_not_crash(self):
+        for junk in ({}, {"important_dates": "soon", "category": 5, "title": None}, None, []):
+            d = self._draft(junk)
+            self.assertIn(d["kind"], ("note",))
+
+    @mock.patch(APP)
+    def test_endpoint(self, _app):
+        analysis = {"title": "Laptop", "category": "warranty",
+                    "important_dates": [{"label": "Warranty ends", "date": self.soon.isoformat()}]}
+        body = {"image_base64": "aGVsbG8=", "media_type": "image/jpeg", "now": self.now.isoformat()}
+        with mock.patch(VERIFY, as_firebase_user(self.client, "alice-uid")):
+            with mock.patch("api.quickadd.analyze_document_image", return_value=analysis):
+                r = self.client.post("/api/capture/photo-draft/", body, format="json")
+            self.assertEqual(r.status_code, 200, r.data)
+            self.assertEqual(r.data["kind"], "event")
+            self.assertEqual(LifeItem.objects.count(), 0)  # nothing saved, no photo kept
+            with mock.patch("api.quickadd.analyze_document_image", side_effect=quickadd.ExtractionError("bad")):
+                self.assertEqual(self.client.post("/api/capture/photo-draft/", body, format="json").status_code, 502)
+            bad = dict(body, now="2026-11-05T10:00:00")
+            self.assertEqual(self.client.post("/api/capture/photo-draft/", bad, format="json").status_code, 400)
+
+    @mock.patch(APP)
+    def test_commit_records_source_type(self, _app):
+        with mock.patch(VERIFY, as_firebase_user(self.client, "alice-uid")):
+            for src in ("photo", "voice"):
+                r = self.client.post("/api/capture/commit/", {
+                    "now": self.now.isoformat(), "source_type": src, "item": {"title": src}}, format="json")
+                self.assertEqual(r.status_code, 201, r.data)
+            bad = self.client.post("/api/capture/commit/", {
+                "now": self.now.isoformat(), "source_type": "hacked", "item": {"title": "x"}}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(sorted(LifeItem.objects.values_list("source_type", flat=True)), ["photo", "voice"])

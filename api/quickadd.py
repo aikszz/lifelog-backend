@@ -16,6 +16,7 @@ is done here in plain code, never by the AI.
 """
 import json
 import logging
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -27,7 +28,7 @@ from google.genai import types
 from rest_framework import serializers
 
 from .models import CalendarEvent, LifeItem, Notification, Reminder, Subscription, Task, UserSettings
-from .services import ExtractionError, _generate_with_fallback, _is_retryable
+from .services import ExtractionError, _generate_with_fallback, _is_retryable, analyze_document_image
 
 logger = logging.getLogger("api")
 
@@ -135,10 +136,13 @@ def _parse_time(value):
 
 
 def _parse_amount(value):
+    """Accepts "499", "1,499.00", "₱549", "PHP 499.50". Anything that is not
+    one clean number comes back as None (the person can fill it in)."""
     if value is None or isinstance(value, bool):
         return None
+    cleaned = re.sub(r"[^0-9.\-]", "", str(value).replace(",", ""))
     try:
-        amount = Decimal(str(value).replace(",", "").strip())
+        amount = Decimal(cleaned)
     except (InvalidOperation, ValueError):
         return None
     if not amount.is_finite() or amount < 0 or amount >= Decimal("99999999"):
@@ -263,6 +267,80 @@ def draft_from_ai(user, raw: dict, now: datetime, original_text: str = "") -> di
     }
 
 
+def build_photo_draft(user, image_base64: str, media_type: str, now: datetime) -> dict:
+    """Read a document photo with the AI and return a draft for the review card.
+    Nothing is saved."""
+    analysis = analyze_document_image(image_base64=image_base64, media_type=media_type)
+    return draft_from_analysis(user, analysis, now)
+
+
+def draft_from_analysis(user, a: dict, now: datetime) -> dict:
+    """Turns the document-analysis JSON into the same draft shape as quick-add.
+    The server picks the date logic: the earliest important date that is still
+    ahead becomes the event / due date; a recurring charge becomes a subscription."""
+    if not isinstance(a, dict):
+        a = {}
+    today = now.date()
+    title = _clean_str(a.get("title"), 80) or _clean_str(a.get("document_type"), 80) or "Scanned document"
+    category = a.get("category") if a.get("category") in CATEGORIES else "other"
+    provider = _clean_str(a.get("merchant_or_company"), 255)
+
+    # Collect the dates the AI found; keep the future ones, earliest first.
+    found = []
+    for entry in a.get("important_dates") if isinstance(a.get("important_dates"), list) else []:
+        if not isinstance(entry, dict):
+            continue
+        day = _parse_date(entry.get("date"))
+        if day is not None:
+            found.append((day, _clean_str(entry.get("label"), 60) or "Date"))
+    future = sorted(d for d in found if d[0] >= today)
+    past = [d for d in found if d[0] < today]
+
+    summary_lines = []
+    base = _clean_str(a.get("summary"), 400)
+    if base:
+        summary_lines.append(base)
+    if provider:
+        summary_lines.append(f"From: {provider}")
+    if a.get("amount") not in (None, ""):
+        summary_lines.append(f"Amount: {_clean_str(str(a.get('amount')), 40)}")
+    for day, label in found:
+        summary_lines.append(f"{label}: {day.isoformat()}")
+    summary = "\n".join(summary_lines)[:2000]
+
+    recurring = a.get("is_recurring") is True
+    if recurring:
+        kind = "subscription"
+    elif future:
+        kind = "bill" if category == "bill" else "event"
+    else:
+        kind = "note"
+
+    raw = {
+        "kind": kind,
+        "title": f"{title}: {future[0][1]}" if kind == "event" and len(f"{title}: {future[0][1]}") <= 80 else title,
+        "category": category,
+        "summary": summary,
+        "date": future[0][0].isoformat() if future else None,
+        "time": None,
+        "amount": a.get("amount"),
+        "provider": provider or title,
+        "billing_frequency": a.get("recurring_frequency"),
+        "confidence": a.get("confidence"),
+    }
+    draft = draft_from_ai(user, raw, now, original_text=title)
+
+    # A recurring charge with no future date, or a note with only old dates,
+    # should say so instead of silently saving with no schedule.
+    if not future and past:
+        draft["warnings"].append({
+            "code": "dates_in_past",
+            "message": "The dates on this document have already passed, so nothing was scheduled.",
+        })
+    draft["questions"] = [q for q in draft["questions"] if not (kind == "note" and q["field"] == "date")]
+    return draft
+
+
 def find_conflicts(user, event, subscription):
     """Overlap and duplicate warnings. They never block saving."""
     warnings = []
@@ -360,8 +438,20 @@ class QuickAddRequestSerializer(serializers.Serializer):
         return value
 
 
+class PhotoDraftRequestSerializer(serializers.Serializer):
+    image_base64 = serializers.CharField(max_length=14_000_000)
+    media_type = serializers.ChoiceField(choices=["image/jpeg", "image/png", "image/webp"], default="image/jpeg")
+    now = _AwareDateTimeField(help_text="The phone's local time with its UTC offset.")
+
+    def validate_now(self, value):
+        if abs(value - timezone.now()) > timedelta(hours=26):
+            raise serializers.ValidationError("Your phone's clock looks wrong.")
+        return value
+
+
 class CommitSerializer(serializers.Serializer):
     now = _AwareDateTimeField()
+    source_type = serializers.ChoiceField(choices=LifeItem.SourceType.choices, default="manual")
     item = _ItemIn()
     event = _EventIn(required=False, allow_null=True, default=None)
     task = _TaskIn(required=False, allow_null=True, default=None)
@@ -396,7 +486,7 @@ def commit_draft(user, data: dict) -> dict:
         title=item_in["title"],
         category=item_in["category"],
         summary=item_in["summary"],
-        source_type=LifeItem.SourceType.MANUAL,
+        source_type=data["source_type"],
         status=LifeItem.Status.UPCOMING if has_date else LifeItem.Status.NEEDS_REVIEW,
     )
 
