@@ -4,7 +4,7 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     UserProfileView, UserSettingsView, LogoutAllView, ExportDataView, LifeItemViewSet, ReminderViewSet, TaskViewSet,
     SubscriptionViewSet, CalendarEventViewSet, NotificationViewSet,
-    CaptureAnalyzeView, VoiceParseView, QuickAddView, CaptureCommitView, PhotoDraftView,
+    CaptureAnalyzeView, VoiceParseView, QuickAddView, CaptureCommitView, PhotoDraftView, HealthView,
 )
 
 router = DefaultRouter()
@@ -18,6 +18,7 @@ router.register("notifications", NotificationViewSet, basename="notification")
 # Login / register / refresh are gone: Firebase Auth handles those in the
 # Flutter app. The API only receives the Firebase ID token.
 urlpatterns = [
+    path("health/", HealthView.as_view(), name="health"),
     path("auth/me/", UserProfileView.as_view(), name="user-profile"),
     path("auth/logout-all/", LogoutAllView.as_view(), name="logout-all"),
     path("auth/export/", ExportDataView.as_view(), name="export-data"),

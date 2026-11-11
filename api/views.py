@@ -323,3 +323,15 @@ class PhotoDraftView(APIView):
         except ExtractionError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(draft, status=status.HTTP_200_OK)
+
+
+class HealthView(APIView):
+    """GET /api/health/ — no login, no database. Used by an uptime pinger so
+    the free Render server does not go to sleep."""
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = []
+
+    def get(self, request):
+        return Response({"ok": True})

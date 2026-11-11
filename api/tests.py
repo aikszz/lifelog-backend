@@ -639,3 +639,11 @@ class PhotoDraftTests(TestCase):
                 "now": self.now.isoformat(), "source_type": "hacked", "item": {"title": "x"}}, format="json")
         self.assertEqual(bad.status_code, 400)
         self.assertEqual(sorted(LifeItem.objects.values_list("source_type", flat=True)), ["photo", "voice"])
+
+
+class HealthTests(TestCase):
+    def test_health_needs_no_login_and_returns_ok(self):
+        r = APIClient().get("/api/health/")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual(APIClient().post("/api/health/").status_code, 405)
