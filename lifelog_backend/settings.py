@@ -21,6 +21,10 @@ DEBUG = os.getenv("DEBUG", "True") == "True"
 if not DEBUG and SECRET_KEY == "insecure-dev-key-change-me":
     raise ImproperlyConfigured("Set a real SECRET_KEY when DEBUG is False.")
 
+# Where the owner admin panel lives. Set ADMIN_URL on Render (e.g. "owner-9f3k/")
+# to move it off the well-known /admin/ address.
+ADMIN_URL = os.getenv("ADMIN_URL", "admin/").strip("/") + "/"
+
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
 # Render/Railway provide their host via this env var — trust it automatically.
 RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME")
