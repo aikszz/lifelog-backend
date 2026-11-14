@@ -1,0 +1,20 @@
+/* LifeLog admin: soft rounded look, serif headings, pill buttons. */
+@import url("https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap");
+
+h1, h2, #site-name, .text-xl.font-semibold {
+  font-family: "Newsreader", Georgia, "Times New Roman", serif;
+  letter-spacing: -0.01em;
+}
+
+/* Pill buttons, rounded cards and fields */
+button, .button, a.button, input[type="submit"], .submit-row button {
+  border-radius: 999px !important;
+}
+input[type="text"], input[type="email"], input[type="password"], input[type="search"],
+select, textarea {
+  border-radius: 16px !important;
+}
+#changelist, .results, .module, .rounded-default {
+  border-radius: 20px;
+}
+table { border-collapse: separate; border-spacing: 0; }
