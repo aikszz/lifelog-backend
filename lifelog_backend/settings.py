@@ -33,6 +33,7 @@ if RENDER_EXTERNAL_HOSTNAME:
     ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
 
 INSTALLED_APPS = [
+    "unfold",  # admin theme; must come before django.contrib.admin
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -43,7 +44,7 @@ INSTALLED_APPS = [
     "django_filters",
     "corsheaders",
     "api",
-    "unfold",  # owner admin panel (django-unfold)
+      
 ]
 
 MIDDLEWARE = [
