@@ -11,6 +11,7 @@ from pathlib import Path
 import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+from .admin_theme import UNFOLD  # noqa: E402,F401  (look of the owner admin)
 
 load_dotenv()
 
@@ -42,6 +43,7 @@ INSTALLED_APPS = [
     "django_filters",
     "corsheaders",
     "api",
+    "unfold",  # owner admin panel (django-unfold)
 ]
 
 MIDDLEWARE = [

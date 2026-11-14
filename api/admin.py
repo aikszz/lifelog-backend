@@ -12,6 +12,8 @@ from django.contrib import admin, messages
 from django.db.models import Count
 from django.utils import timezone
 from firebase_admin import auth as firebase_auth
+from unfold.admin import ModelAdmin
+from unfold.decorators import display
 
 from .firebase_client import get_firebase_app
 from .models import User, UserSettings
@@ -24,9 +26,9 @@ admin.site.index_title = "Accounts"
 
 
 @admin.register(User)
-class AccountAdmin(admin.ModelAdmin):
+class AccountAdmin(ModelAdmin):
     list_display = (
-        "email", "username", "is_active", "date_joined", "last_login",
+        "email", "username", "status", "date_joined", "last_login",
         "items", "tasks", "reminders", "events", "subs",
     )
     list_filter = ("is_active", "is_staff", "date_joined")
@@ -59,6 +61,13 @@ class AccountAdmin(admin.ModelAdmin):
             _events=Count("calendar_events", distinct=True),
             _subs=Count("subscriptions", distinct=True),
         )
+
+    @display(
+        description="Status", ordering="is_active",
+        label={"Active": "success", "Disabled": "danger"},
+    )
+    def status(self, obj):
+        return "Active" if obj.is_active else "Disabled"
 
     @admin.display(description="Items", ordering="_items")
     def items(self, obj):
@@ -120,7 +129,7 @@ class AccountAdmin(admin.ModelAdmin):
 
 
 @admin.register(UserSettings)
-class UserSettingsAdmin(admin.ModelAdmin):
+class UserSettingsAdmin(ModelAdmin):
     """Preferences only (language, time zone, formats). Read only."""
 
     list_display = ("user", "language", "timezone", "date_format", "time_format", "week_start")
@@ -134,4 +143,3 @@ class UserSettingsAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
-        

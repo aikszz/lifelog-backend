@@ -1,4 +1,4 @@
-Django==5.0.6
+Django==5.2.19
 djangorestframework==3.15.1
 django-filter==24.2
 django-cors-headers==4.3.1
@@ -9,3 +9,4 @@ python-dotenv==1.0.1
 google-genai>=1.0.0
 firebase-admin>=6.5.0
 psycopg2-binary>=2.9.10
+django-unfold==0.90.0
