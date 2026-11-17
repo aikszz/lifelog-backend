@@ -146,5 +146,6 @@ button, .submit-row button, input[type="submit"] { border-radius: 999px !importa
 .module { border-radius: 22px; }
 fieldset.module { background: var(--ll-card); border-color: var(--ll-line); }
 #changelist.module { background: transparent !important; }
+#content table caption { padding: 8px 0 4px 14px; }
 
 body.login #page { margin: 0; min-height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
