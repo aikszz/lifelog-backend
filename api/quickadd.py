@@ -26,6 +26,7 @@ from django.utils import timezone
 from google import genai
 from google.genai import types
 from rest_framework import serializers
+from . import embeddings
 
 from .models import CalendarEvent, LifeItem, Notification, Reminder, Subscription, Task, UserSettings
 from .services import ExtractionError, _generate_with_fallback, _is_retryable, analyze_document_image
@@ -252,6 +253,11 @@ def draft_from_ai(user, raw: dict, now: datetime, original_text: str = "") -> di
         }
 
     warnings += find_conflicts(user, event, subscription)
+    hints = semantic_hints(user, item, {w["code"] for w in warnings})
+    warnings += hints["warnings"]
+    suggestion = hints["category_suggestion"]
+    if suggestion:
+        item["category"] = suggestion["category"]  # the person can still change it on the review card
 
     return {
         "kind": kind,
@@ -263,6 +269,7 @@ def draft_from_ai(user, raw: dict, now: datetime, original_text: str = "") -> di
         "warnings": warnings,
         "questions": questions,
         "confidence": confidence,
+        "category_suggestion": suggestion,
         "has_actions": any([event, task, subscription]),
     }
 
@@ -374,6 +381,47 @@ def find_conflicts(user, event, subscription):
     return warnings
 
 
+def semantic_hints(user, item, known_codes):
+    """Compare the draft with the person's OWN saved items by meaning."""
+    result = {"warnings": [], "category_suggestion": None}
+    try:
+        with transaction.atomic():
+            if not LifeItem.objects.filter(user=user, embedding__isnull=False).exists():
+                return result  # nothing to compare with: skip the AI call
+            vector = embeddings.embed_item_fields(item["title"], item["category"], item["summary"])
+            if vector is None:
+                return result
+            matches = embeddings.find_similar_items(user, vector, limit=1)
+    except Exception:
+        logger.exception("Semantic hints failed")
+        return result
+    if not matches:
+        return result
+
+    match = matches[0]
+    distance = match.distance
+    already_flagged = {"duplicate_event", "duplicate_subscription"} & set(known_codes)
+    if distance < embeddings.DUPLICATE_DISTANCE and not already_flagged:
+        result["warnings"].append({
+            "code": "semantic_duplicate",
+            "message": f"This looks like “{match.title}”, which you already saved.",
+            "item_id": match.pk,
+        })
+    if (
+        item["category"] == LifeItem.Category.OTHER
+        and distance < embeddings.CATEGORY_DISTANCE
+        and match.category != LifeItem.Category.OTHER
+    ):
+        label = LifeItem.Category(match.category).label
+        result["category_suggestion"] = {
+            "category": match.category, "label": label, "from_title": match.title,
+        }
+        result["warnings"].append({
+            "code": "category_suggested",
+            "message": f"Category set to {label} to match “{match.title}”.",
+        })
+    return result
+
 # --------------------------------------------------------------------------
 # 2. Commit what the person approved (one transaction)
 # --------------------------------------------------------------------------
@@ -473,10 +521,17 @@ def _plural(n, word):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-@transaction.atomic
 def commit_draft(user, data: dict) -> dict:
     """Save the approved draft. Returns ids plus a message that is built from
     what was REALLY saved (never from what the app asked for)."""
+    item_in = data["item"]
+    # The AI call happens BEFORE the transaction opens. No vector (None) is fine.
+    vector = embeddings.embed_item_fields(item_in["title"], item_in["category"], item_in["summary"])
+    return _commit_in_transaction(user, data, vector)
+
+
+@transaction.atomic
+def _commit_in_transaction(user, data: dict, vector) -> dict:
     now = data["now"]
     item_in = data["item"]
     has_date = bool(data["event"] or data["task"] and data["task"]["due_date"] or data["subscription"])
@@ -488,6 +543,7 @@ def commit_draft(user, data: dict) -> dict:
         summary=item_in["summary"],
         source_type=data["source_type"],
         status=LifeItem.Status.UPCOMING if has_date else LifeItem.Status.NEEDS_REVIEW,
+        embedding=vector,
     )
 
     created = {"life_item": item.pk, "event": None, "task": None, "subscription": None, "reminders": []}

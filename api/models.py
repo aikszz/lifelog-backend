@@ -10,6 +10,10 @@ import datetime
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from pgvector.django import HnswIndex, VectorField
+
+# Size of the Gemini embedding we store (gemini-embedding-001 cut down to 768).
+EMBEDDING_DIMENSIONS = 768
 
 
 class User(AbstractUser):
@@ -134,7 +138,11 @@ class LifeItem(models.Model):
         null=True, blank=True,
         help_text="AI's overall confidence in this extraction, 0.0–1.0. Null for manually-entered items.",
     )
+
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.NEEDS_REVIEW)
+        # Meaning-vector of title + category + summary (see api/embeddings.py).
+    # Null until generated. Never sent to the app; queries use .defer("embedding").
+    embedding = VectorField(dimensions=EMBEDDING_DIMENSIONS, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -143,7 +151,15 @@ class LifeItem(models.Model):
         indexes = [
             models.Index(fields=["user", "status"]),
             models.Index(fields=["user", "category"]),
+            HnswIndex(
+                name="lifeitem_embedding_hnsw",
+                fields=["embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
         ]
+        
 
     def __str__(self):
         return self.title
