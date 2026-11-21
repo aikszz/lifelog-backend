@@ -2,6 +2,7 @@ import logging
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from firebase_admin import auth as firebase_auth
 from rest_framework import generics, mixins, permissions, status, viewsets
@@ -9,6 +10,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
+from . import embeddings
 
 from .firebase_client import get_firebase_app
 from .models import (
@@ -127,7 +129,7 @@ class ExportDataView(APIView):
             "exported_at": timezone.now().isoformat(),
             "profile": UserProfileSerializer(user, context=ctx).data,
             "settings": UserSettingsSerializer(settings_obj, context=ctx).data,
-            "life_items": rows(LifeItem.objects.prefetch_related("extracted_fields"), LifeItemSerializer),
+            "life_items": rows(LifeItem.objects.defer("embedding").prefetch_related("extracted_fields"), LifeItemSerializer),
             "tasks": rows(Task.objects.all(), TaskSerializer),
             "reminders": rows(Reminder.objects.all(), ReminderSerializer),
             "subscriptions": rows(Subscription.objects.all(), SubscriptionSerializer),
@@ -154,9 +156,13 @@ class NotifyOnCreateMixin:
     notify_message = ""
     notify_type = ""
 
+    def save_kwargs(self):
+        """Extra fields to save with the new record (none by default)."""
+        return {}
+
     def perform_create(self, serializer):
         with transaction.atomic():
-            obj = serializer.save()
+            obj = serializer.save(**self.save_kwargs())
             prefs = UserSettings.objects.filter(user=self.request.user).first()
             if prefs is None or prefs.notify_in_app:  # respect the Settings toggle
                 Notification.objects.create(
@@ -170,12 +176,64 @@ class NotifyOnCreateMixin:
 
 
 class LifeItemViewSet(NotifyOnCreateMixin, UserScopedModelViewSet):
-    queryset = LifeItem.objects.prefetch_related("extracted_fields")
+    """Items. `GET ?q=...` searches by meaning (see api/embeddings.py)."""
+
+    # The embedding (768 numbers per item) is never loaded or sent to the app.
+    queryset = LifeItem.objects.defer("embedding").prefetch_related("extracted_fields")
     serializer_class = LifeItemSerializer
     filterset_fields = ["status", "category"]
     notify_title = "Item saved"
     notify_message = "A new item has been saved to your LifeLog."
     notify_type = "life_item"
+    MAX_QUERY_CHARS = 300
+
+    def get_throttles(self):
+        throttles = super().get_throttles()
+        if getattr(self, "action", None) == "list" and self.request.query_params.get("q", "").strip():
+            self.throttle_scope = "search"  # each ?q= search costs one embedding call
+            throttles.append(ScopedRateThrottle())
+        return throttles
+
+    def save_kwargs(self):
+        return {"embedding": self._new_embedding}
+
+    def perform_create(self, serializer):
+        data = serializer.validated_data
+        self._new_embedding = embeddings.embed_item_fields(
+            data.get("title", ""), data.get("category", LifeItem.Category.OTHER), data.get("summary", ""),
+        )
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        changed = serializer.validated_data
+        if {"title", "category", "summary"} & set(changed):
+            item = serializer.instance
+            vector = embeddings.embed_item_fields(
+                changed.get("title", item.title),
+                changed.get("category", item.category),
+                changed.get("summary", item.summary),
+            )
+            serializer.save(embedding=vector)
+        else:
+            serializer.save()
+
+    def list(self, request, *args, **kwargs):
+        query = request.query_params.get("q", "").strip()[: self.MAX_QUERY_CHARS]
+        if not query:
+            return super().list(request, *args, **kwargs)
+
+        mine = self.filter_queryset(self.get_queryset())  # this user's items + filters
+        vector = embeddings.generate_embedding(query)
+        if vector is not None:
+            results = embeddings.rank_by_similarity(mine, vector, max_distance=embeddings.SEARCH_DISTANCE)
+        else:
+            results = mine.filter(Q(title__icontains=query) | Q(summary__icontains=query))
+
+        page = self.paginate_queryset(results)
+        serializer = self.get_serializer(page if page is not None else results, many=True)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
 
 
 class ReminderViewSet(NotifyOnCreateMixin, UserScopedModelViewSet):

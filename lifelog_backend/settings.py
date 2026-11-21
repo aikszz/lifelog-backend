@@ -179,6 +179,7 @@ REST_FRAMEWORK = {
         "user": "1000/hour",
         "ai": "30/hour",   # Gemini-backed endpoints (capture/voice) cost money
         "export": "5/hour",  # data export builds a big response
+        "search": "120/hour",  # ?q= meaning-search embeds the query (Gemini call)
     },
 }
 
@@ -197,3 +198,8 @@ LOGGING = {
         "api": {"handlers": ["console"], "level": "INFO", "propagate": False},
     },
 }
+
+# --- Semantic search / duplicate detection (embeddings) ---
+# text-embedding-004 was retired by Google in January 2026; its replacement is
+# gemini-embedding-001, asked for at 768 dimensions to match the database column.
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")

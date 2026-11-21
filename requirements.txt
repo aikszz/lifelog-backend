@@ -10,3 +10,4 @@ google-genai>=1.0.0
 firebase-admin>=6.5.0
 psycopg2-binary>=2.9.10
 django-unfold==0.90.0
+pgvector>=0.3.6
